@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
-use crate::firewall::Firewall;
+use crate::firewall::{Firewall, Installed, Target};
 use crate::shaper::{Outcome, Shaper};
 use crate::state::{AppInfo, EtwStatus, Shared, State};
-use crate::store::Rules;
+use crate::store::{DomainRule, Rules};
+use crate::throttle::Throttle;
 use crate::util::{fmt_ago, fmt_bytes, fmt_rate};
 
 const C_DOWN: Color32 = Color32::from_rgb(86, 170, 255);
@@ -46,10 +47,22 @@ enum Action {
     Lockdown(bool),
     RemoveAll,
     PickAndBlock,
-    /// Set an upload cap (bytes/s) on several programs: (path, name) pairs.
-    SetLimit(Vec<(String, String)>, u64),
+    /// Set caps (upload, download in bytes/s; 0 = none) on several programs: (path, name) pairs.
+    SetLimit(Vec<(String, String)>, u64, u64),
     ClearLimit(String),
+    /// PC-wide upload cap.
     SetGlobalLimit(Option<u64>),
+    /// PC-wide download cap.
+    SetGlobalDownLimit(Option<u64>),
+    /// Text typed by the user: an address, a range or a domain.
+    BlockTyped(String),
+    /// (address or CIDR, note for display)
+    BlockIp(String, String),
+    UnblockIp(String),
+    BlockDomain(String),
+    UnblockDomain(String),
+    /// The monitor saw `ip` resolved for blocked `domain`.
+    DomainHit(String, IpAddr),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,10 +134,26 @@ impl LimitInput {
     }
 }
 
-/// The "set upload limit" pop-up.
+/// The "set speed limit" pop-up.
 struct LimitDialog {
     targets: Vec<(String, String)>,
-    input: LimitInput,
+    up_on: bool,
+    up: LimitInput,
+    down_on: bool,
+    down: LimitInput,
+}
+
+impl LimitDialog {
+    fn new(targets: Vec<(String, String)>, current: Option<(u64, u64)>) -> Self {
+        let (up, down) = current.unwrap_or((0, 0));
+        Self {
+            targets,
+            up_on: up > 0,
+            up: LimitInput::from_bytes(if up > 0 { Some(up) } else { None }),
+            down_on: down > 0,
+            down: LimitInput::from_bytes(if down > 0 { Some(down) } else { None }),
+        }
+    }
 }
 
 pub struct App {
@@ -133,6 +162,7 @@ pub struct App {
     fw_error: String,
     rules: Rules,
     shaper: Shaper,
+    throttle: Throttle,
     tab: Tab,
     search: String,
     selected_app: Option<String>,
@@ -140,6 +170,9 @@ pub struct App {
     checked: HashSet<String>,
     limit_dialog: Option<LimitDialog>,
     global_limit_input: LimitInput,
+    global_down_input: LimitInput,
+    /// Text box on the Rules tab for an address or domain to block.
+    block_input: String,
     status: Option<(String, Instant, bool)>,
     show_inactive: bool,
     sort: AppSort,
@@ -148,15 +181,28 @@ pub struct App {
     confirm_remove_all: bool,
 }
 
-/// Human-readable upload cap, e.g. "500 KB/s".
+/// Human-readable cap, e.g. "500 KB/s".
 fn fmt_limit(b: u64) -> String {
     fmt_rate(b as f64)
+}
+
+/// Both caps in one short string, e.g. "↑500 KB/s ↓2 MB/s".
+fn fmt_limits(up: u64, down: u64) -> String {
+    let mut parts = Vec::new();
+    if up > 0 {
+        parts.push(format!("↑{}", fmt_limit(up)));
+    }
+    if down > 0 {
+        parts.push(format!("↓{}", fmt_limit(down)));
+    }
+    parts.join(" ")
 }
 
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         shared: Shared,
+        throttle: Throttle,
         start_tab: Option<String>,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -182,9 +228,12 @@ impl App {
             fw_error,
             rules: Rules::default(),
             shaper: Shaper::new(),
+            throttle,
             checked: HashSet::new(),
             limit_dialog: None,
             global_limit_input: LimitInput::from_bytes(None),
+            global_down_input: LimitInput::from_bytes(None),
+            block_input: String::new(),
             tab: match start_tab.as_deref() {
                 Some("apps") => Tab::Apps,
                 Some("connections") => Tab::Connections,
@@ -207,22 +256,64 @@ impl App {
             match fw.list() {
                 Ok(listed) => {
                     let mut lockdown = false;
+                    // Adopt anything in the engine that rules.json does not know about.
                     for l in &listed {
-                        if l.lockdown {
-                            lockdown = true;
-                        } else if !rules.contains(&l.path) {
-                            let name = crate::util::file_name_of(&l.path);
-                            rules.add(&l.path, &name);
+                        match l {
+                            Installed::Lockdown => lockdown = true,
+                            Installed::App(p) => {
+                                if !rules.contains(p) {
+                                    let name = crate::util::file_name_of(p);
+                                    rules.add(p, &name);
+                                }
+                            }
+                            Installed::Ip(t) => rules.add_ip(t, ""),
+                            Installed::DomainIp { domain, ip } => match rules.domain_mut(domain) {
+                                Some(d) => {
+                                    if !d.ips.contains(ip) {
+                                        d.ips.push(ip.clone());
+                                    }
+                                }
+                                None => rules.blocked_domains.push(DomainRule {
+                                    domain: domain.clone(),
+                                    ips: vec![ip.clone()],
+                                    hosts: false,
+                                }),
+                            },
                         }
                     }
                     // Re-apply saved rules that are missing from the engine.
                     for r in rules.blocked.clone() {
-                        if !listed
-                            .iter()
-                            .any(|l| !l.lockdown && l.path.eq_ignore_ascii_case(&r.path))
-                        {
+                        let present = listed.iter().any(
+                            |l| matches!(l, Installed::App(p) if p.eq_ignore_ascii_case(&r.path)),
+                        );
+                        if !present {
                             if let Err(e) = fw.block_app(&r.path) {
                                 log::warn!("could not re-apply block for {}: {e}", r.path);
+                            }
+                        }
+                    }
+                    for r in rules.blocked_ips.clone() {
+                        if !listed.contains(&Installed::Ip(r.target.clone())) {
+                            if let Err(e) = fw.block_ip(&r.target) {
+                                log::warn!("could not re-apply block for {}: {e}", r.target);
+                            }
+                        }
+                    }
+                    for d in rules.blocked_domains.clone() {
+                        for ip in &d.ips {
+                            let want = Installed::DomainIp {
+                                domain: d.domain.clone(),
+                                ip: ip.clone(),
+                            };
+                            if !listed.contains(&want) {
+                                if let Ok(a) = ip.parse::<IpAddr>() {
+                                    if let Err(e) = fw.block_domain_ip(&d.domain, a) {
+                                        log::warn!(
+                                            "could not re-apply block for {}: {e}",
+                                            d.domain
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -243,14 +334,65 @@ impl App {
                 .map(|r| r.path.to_lowercase())
                 .collect();
             s.lockdown = rules.lockdown;
+            s.blocked_ips = rules
+                .blocked_ips
+                .iter()
+                .filter_map(|r| r.target.parse::<IpAddr>().ok())
+                .chain(
+                    rules
+                        .blocked_domains
+                        .iter()
+                        .flat_map(|d| d.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok())),
+                )
+                .collect();
+            s.blocked_domains = rules
+                .blocked_domains
+                .iter()
+                .map(|d| d.domain.clone())
+                .collect();
         }
-        // Re-create saved upload limits in Windows QoS (needs admin; fails quietly otherwise).
+        // Re-create saved speed limits (need admin; fail quietly otherwise).
         if app.fw.is_some() {
             app.shaper.reconcile(&rules.limits, rules.global_up_limit);
+            for l in &rules.limits {
+                if l.down_bytes_per_sec > 0 {
+                    app.throttle.set_app(&l.path, l.down_bytes_per_sec);
+                }
+            }
+            app.throttle.set_global(rules.global_down_limit);
         }
         app.global_limit_input = LimitInput::from_bytes(rules.global_up_limit);
+        app.global_down_input = LimitInput::from_bytes(rules.global_down_limit);
         app.rules = rules;
         app
+    }
+
+    fn open_limit_dialog(&mut self, targets: Vec<(String, String)>) {
+        let current = targets.first().and_then(|(p, _)| self.rules.limit_for(p));
+        self.limit_dialog = Some(LimitDialog::new(targets, current));
+    }
+
+    /// Keep the monitor's view of blocked addresses/domains in step with the rules.
+    fn sync_blocklists(&self) {
+        let mut s = self.shared.lock();
+        s.blocked_ips = self
+            .rules
+            .blocked_ips
+            .iter()
+            .filter_map(|r| r.target.parse::<IpAddr>().ok())
+            .chain(
+                self.rules
+                    .blocked_domains
+                    .iter()
+                    .flat_map(|d| d.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok())),
+            )
+            .collect();
+        s.blocked_domains = self
+            .rules
+            .blocked_domains
+            .iter()
+            .map(|d| d.domain.clone())
+            .collect();
     }
 
     fn handle_outcome(&mut self, o: Outcome) {
@@ -260,7 +402,7 @@ impl App {
                 name,
                 up_bytes_per_sec,
             } => {
-                self.rules.set_limit(&path, &name, up_bytes_per_sec);
+                self.rules.set_up_limit(&path, &name, up_bytes_per_sec);
                 self.rules.save();
                 self.notify(
                     format!("Upload limit for {name}: {}", fmt_limit(up_bytes_per_sec)),
@@ -268,7 +410,7 @@ impl App {
                 );
             }
             Outcome::LimitCleared { path } => {
-                self.rules.clear_limit(&path);
+                self.rules.set_up_limit(&path, "", 0);
                 self.rules.save();
                 self.notify(
                     format!(
@@ -288,12 +430,7 @@ impl App {
                     None => self.notify("PC-wide upload limit removed", false),
                 }
             }
-            Outcome::Reconciled => {}
-            Outcome::AllRemoved => {
-                self.rules.limits.clear();
-                self.rules.global_up_limit = None;
-                self.rules.save();
-            }
+            Outcome::Reconciled | Outcome::AllRemoved => {}
             Outcome::Error(e) => self.notify(e, true),
         }
     }
@@ -385,14 +522,7 @@ impl App {
                     Some(e) => self.notify(format!("Allowed {ok} of {}: {e}", paths.len()), true),
                 }
             }
-            Action::SetLimit(items, bytes) => {
-                if bytes == 0 {
-                    self.notify(
-                        "Enter a limit above zero (or remove the limit instead).",
-                        true,
-                    );
-                    return;
-                }
+            Action::SetLimit(items, up, down) => {
                 let mut n = 0;
                 for (path, name) in items {
                     if path.is_empty() {
@@ -402,16 +532,41 @@ impl App {
                         );
                         continue;
                     }
-                    self.shaper.set_limit(&path, &name, bytes);
+                    let (cur_up, cur_down) = self.rules.limit_for(&path).unwrap_or((0, 0));
+                    if up != cur_up {
+                        if up == 0 {
+                            self.shaper.clear_limit(&path);
+                        } else {
+                            self.shaper.set_limit(&path, &name, up);
+                        }
+                    }
+                    if down != cur_down {
+                        self.throttle.set_app(&path, down);
+                        self.rules.set_down_limit(&path, &name, down);
+                    }
                     n += 1;
                 }
+                self.rules.save();
                 if n > 0 {
-                    self.notify(format!("Applying upload limit to {n} program(s)…"), false);
+                    let what = if up == 0 && down == 0 {
+                        "Removing limits".to_string()
+                    } else {
+                        format!("Applying {} to", fmt_limits(up, down))
+                    };
+                    self.notify(format!("{what} {n} program(s)"), false);
                 }
             }
             Action::ClearLimit(path) => {
-                self.shaper.clear_limit(&path);
-                self.notify("Removing upload limit…", false);
+                let (cur_up, cur_down) = self.rules.limit_for(&path).unwrap_or((0, 0));
+                if cur_up > 0 {
+                    self.shaper.clear_limit(&path);
+                }
+                if cur_down > 0 {
+                    self.throttle.set_app(&path, 0);
+                    self.rules.set_down_limit(&path, "", 0);
+                    self.rules.save();
+                }
+                self.notify("Removing speed limit…", false);
             }
             Action::SetGlobalLimit(b) => {
                 if b == Some(0) {
@@ -423,6 +578,159 @@ impl App {
                 }
                 self.shaper.set_global(b);
                 self.notify("Applying PC-wide upload limit…", false);
+            }
+            Action::SetGlobalDownLimit(b) => {
+                if b == Some(0) {
+                    self.notify(
+                        "Enter a limit above zero (or remove the limit instead).",
+                        true,
+                    );
+                    return;
+                }
+                self.throttle.set_global(b);
+                self.rules.global_down_limit = b;
+                self.rules.save();
+                match b {
+                    Some(b) => {
+                        self.notify(format!("PC-wide download limit: {}", fmt_limit(b)), false)
+                    }
+                    None => self.notify("PC-wide download limit removed", false),
+                }
+            }
+            Action::BlockTyped(text) => {
+                let text = text.trim().to_string();
+                if let Some(t) = Target::parse(&text) {
+                    self.apply(Action::BlockIp(t.canonical(), String::new()));
+                } else if let Some(d) = crate::domains::normalise(&text) {
+                    self.apply(Action::BlockDomain(d));
+                } else if !text.is_empty() {
+                    self.notify(
+                        format!("'{text}' is not an IP address, a CIDR range or a domain name."),
+                        true,
+                    );
+                }
+            }
+            Action::BlockIp(target, note) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                if self.rules.has_ip(&target) {
+                    self.notify(format!("{target} is already blocked."), false);
+                    return;
+                }
+                match fw.block_ip(&target) {
+                    Ok(()) => {
+                        self.rules.add_ip(&target, &note);
+                        self.rules.save();
+                        self.sync_blocklists();
+                        self.notify(format!("Blocked {target}"), false);
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::UnblockIp(target) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                match fw.unblock_ip(&target) {
+                    Ok(()) => {
+                        self.rules.remove_ip(&target);
+                        self.rules.save();
+                        self.sync_blocklists();
+                        self.notify(format!("Unblocked {target}"), false);
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::BlockDomain(domain) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                if self.rules.has_domain(&domain) {
+                    self.notify(format!("{domain} is already blocked."), false);
+                    return;
+                }
+                let ips = crate::domains::resolve(&domain);
+                let mut blocked: Vec<String> = Vec::new();
+                let mut first_err: Option<String> = None;
+                for ip in &ips {
+                    match fw.block_domain_ip(&domain, *ip) {
+                        Ok(()) => blocked.push(ip.to_string()),
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                let hosts = match crate::domains::hosts_add(&domain) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("hosts file: {e}");
+                        first_err.get_or_insert(format!("hosts file not updated ({e})"));
+                        false
+                    }
+                };
+                let n = blocked.len();
+                self.rules.blocked_domains.push(DomainRule {
+                    domain: domain.clone(),
+                    ips: blocked,
+                    hosts,
+                });
+                self.rules.save();
+                self.sync_blocklists();
+                match first_err {
+                    None => self.notify(
+                        format!(
+                            "Blocked {domain}: {n} address(es) now, more as they are resolved."
+                        ),
+                        false,
+                    ),
+                    Some(e) => self.notify(
+                        format!("Blocked {domain} ({n} addresses) with a problem: {e}"),
+                        true,
+                    ),
+                }
+            }
+            Action::UnblockDomain(domain) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                let mut first_err: Option<String> = None;
+                if let Some(d) = self.rules.domain_mut(&domain) {
+                    for ip in d.ips.clone() {
+                        if let Err(e) = fw.unblock_domain_ip(&domain, &ip) {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                if let Err(e) = crate::domains::hosts_remove(&domain) {
+                    first_err.get_or_insert(e);
+                }
+                self.rules.remove_domain(&domain);
+                self.rules.save();
+                self.sync_blocklists();
+                match first_err {
+                    None => self.notify(format!("Unblocked {domain}"), false),
+                    Some(e) => self.notify(format!("Unblocked {domain} with a problem: {e}"), true),
+                }
+            }
+            Action::DomainHit(domain, ip) => {
+                let Some(fw) = &self.fw else {
+                    return;
+                };
+                if fw.block_domain_ip(&domain, ip).is_ok() {
+                    if let Some(d) = self.rules.domain_mut(&domain) {
+                        let s = ip.to_string();
+                        if !d.ips.contains(&s) {
+                            d.ips.push(s);
+                        }
+                    }
+                    self.rules.save();
+                    self.sync_blocklists();
+                }
             }
             Action::Lockdown(on) => {
                 let Some(fw) = &self.fw else {
@@ -452,6 +760,10 @@ impl App {
                     return;
                 };
                 self.shaper.remove_all();
+                self.throttle.clear_all();
+                for d in &self.rules.blocked_domains {
+                    let _ = crate::domains::hosts_remove(&d.domain);
+                }
                 match fw.remove_all() {
                     Ok(()) => {
                         self.rules = Rules::default();
@@ -460,6 +772,9 @@ impl App {
                             let mut s = self.shared.lock();
                             s.blocked.clear();
                             s.lockdown = false;
+                            s.blocked_ips.clear();
+                            s.blocked_domains.clear();
+                            s.domain_hits.clear();
                         }
                         self.notify("All Reeper firewall rules removed.", false);
                     }
@@ -487,6 +802,15 @@ impl eframe::App for App {
         let mut actions: Vec<Action> = Vec::new();
         for o in self.shaper.poll() {
             self.handle_outcome(o);
+        }
+        // Addresses the monitor saw resolved for blocked domains, and the limiter's state.
+        let hits: Vec<(String, IpAddr)> = {
+            let mut s = self.shared.lock();
+            s.throttled = self.throttle.active().into_iter().collect();
+            std::mem::take(&mut s.domain_hits)
+        };
+        for (d, ip) in hits {
+            self.apply(Action::DomainHit(d, ip));
         }
 
         let shared = self.shared.clone();
@@ -583,6 +907,10 @@ impl eframe::App for App {
                             ui.spinner();
                             ui.label(RichText::new("applying speed limit…").color(C_WARN));
                         }
+                        if let Some(e) = self.throttle.error() {
+                            ui.label(RichText::new("download limiter error").color(C_BAD))
+                                .on_hover_text(e);
+                        }
                     });
                 });
             });
@@ -591,7 +919,7 @@ impl eframe::App for App {
                 Tab::Overview => self.overview(ui, &s, &mut actions),
                 Tab::Apps => self.apps_tab(ui, &s, &mut actions),
                 Tab::Connections => self.connections_tab(ui, &s),
-                Tab::Destinations => self.destinations_tab(ui, &s),
+                Tab::Destinations => self.destinations_tab(ui, &s, &mut actions),
                 Tab::Rules => self.rules_tab(ui, &s, &mut actions),
                 Tab::Usage => self.usage_tab(ui, &s),
             });
@@ -895,14 +1223,11 @@ impl App {
                 actions.push(Action::UnblockMany(targets.iter().map(|(p, _)| p.clone()).collect()));
             }
             if ui
-                .add_enabled(n > 0, egui::Button::new("Limit upload speed…"))
-                .on_hover_text("Cap how fast the ticked programs may send data")
+                .add_enabled(n > 0, egui::Button::new("Limit speed…"))
+                .on_hover_text("Cap how fast the ticked programs may send or receive data")
                 .clicked()
             {
-                self.limit_dialog = Some(LimitDialog {
-                    targets: targets.clone(),
-                    input: LimitInput::from_bytes(targets.first().and_then(|(p, _)| self.rules.limit_for(p))),
-                });
+                self.open_limit_dialog(targets.clone());
             }
             if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
                 self.checked.clear();
@@ -970,7 +1295,7 @@ impl App {
                         &[
                             "App",
                             "Status",
-                            "Up limit",
+                            "Speed limit",
                             "Down/s",
                             "Up/s",
                             "Recv today",
@@ -1009,22 +1334,28 @@ impl App {
                         row.col(|ui| {
                             if !can_act {
                                 ui.label(RichText::new("n/a").color(C_DIM));
-                            } else if let Some(b) = rules.limit_for(&a.path) {
+                            } else if let Some((up, down)) = rules.limit_for(&a.path) {
+                                let held = s.throttled.contains(&a.key);
+                                let color = if held { C_BAD } else { C_WARN };
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(fmt_limit(b)).color(C_WARN),
+                                            RichText::new(fmt_limits(up, down)).color(color).monospace(),
                                         )
                                         .small(),
                                     )
-                                    .on_hover_text("Click to change or remove this upload limit")
+                                    .on_hover_text(if held {
+                                        "Over its download budget: inbound packets are being held back right now. Click to change or remove."
+                                    } else {
+                                        "Click to change or remove this limit"
+                                    })
                                     .clicked()
                                 {
                                     open_limit = Some((a.path.clone(), a.name.clone()));
                                 }
                             } else if ui
                                 .add(egui::Button::new("set…").small())
-                                .on_hover_text("Cap upload speed for this program")
+                                .on_hover_text("Cap upload / download speed for this program")
                                 .clicked()
                             {
                                 open_limit = Some((a.path.clone(), a.name.clone()));
@@ -1070,11 +1401,7 @@ impl App {
             }
         }
         if let Some((path, name)) = open_limit {
-            let cur = self.rules.limit_for(&path);
-            self.limit_dialog = Some(LimitDialog {
-                targets: vec![(path, name)],
-                input: LimitInput::from_bytes(cur),
-            });
+            self.open_limit_dialog(vec![(path, name)]);
         }
         if let Some(k) = clicked {
             self.selected_app = if selected.as_deref() == Some(k.as_str()) {
@@ -1138,16 +1465,16 @@ impl App {
         }
     }
 
-    /// Pop-up for setting or removing an upload limit on one or more programs.
+    /// Pop-up for setting or removing speed limits on one or more programs.
     fn limit_dialog_window(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Some(dlg) = self.limit_dialog.as_mut() else {
             return;
         };
         let mut close = false;
         let title = if dlg.targets.len() == 1 {
-            format!("Upload limit: {}", dlg.targets[0].1)
+            format!("Speed limit: {}", dlg.targets[0].1)
         } else {
-            format!("Upload limit for {} programs", dlg.targets.len())
+            format!("Speed limit for {} programs", dlg.targets.len())
         };
         let existing: Vec<String> = dlg
             .targets
@@ -1160,41 +1487,67 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                ui.label("Maximum upload (send) speed for this program:");
-                ui.horizontal(|ui| {
-                    dlg.input.show(ui, "limit_unit");
-                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.input.to_bytes()))).color(C_DIM).monospace());
-                });
-                ui.horizontal(|ui| {
-                    for (label, v, u) in [
-                        ("100 KB/s", 100.0, Unit::KBs),
-                        ("500 KB/s", 500.0, Unit::KBs),
-                        ("1 MB/s", 1.0, Unit::MBs),
-                        ("5 MB/s", 5.0, Unit::MBs),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            dlg.input = LimitInput { value: v, unit: u };
+                egui::Grid::new("limit_grid").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.checkbox(&mut dlg.up_on, RichText::new("Upload").color(C_UP).strong());
+                    ui.add_enabled_ui(dlg.up_on, |ui| {
+                        ui.horizontal(|ui| dlg.up.show(ui, "limit_up_unit"));
+                    });
+                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.up.to_bytes()))).color(C_DIM).monospace());
+                    ui.horizontal(|ui| {
+                        for (label, v, u) in [("100 KB/s", 100.0, Unit::KBs), ("1 MB/s", 1.0, Unit::MBs), ("5 MB/s", 5.0, Unit::MBs)] {
+                            if ui.small_button(label).clicked() {
+                                dlg.up = LimitInput { value: v, unit: u };
+                                dlg.up_on = true;
+                            }
                         }
-                    }
+                    });
+                    ui.end_row();
+
+                    ui.checkbox(&mut dlg.down_on, RichText::new("Download").color(C_DOWN).strong());
+                    ui.add_enabled_ui(dlg.down_on, |ui| {
+                        ui.horizontal(|ui| dlg.down.show(ui, "limit_down_unit"));
+                    });
+                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.down.to_bytes()))).color(C_DIM).monospace());
+                    ui.horizontal(|ui| {
+                        for (label, v, u) in [("500 KB/s", 500.0, Unit::KBs), ("2 MB/s", 2.0, Unit::MBs), ("10 MB/s", 10.0, Unit::MBs)] {
+                            if ui.small_button(label).clicked() {
+                                dlg.down = LimitInput { value: v, unit: u };
+                                dlg.down_on = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(
+                    RichText::new("Upload caps use Windows policy-based QoS and are precise.")
+                        .color(C_DIM)
+                        .small(),
+                );
+                ui.label(
                     RichText::new(
-                        "Applied with Windows policy-based QoS. Only outgoing data can be capped without a kernel driver; download speed is not affected.",
+                        "Download caps work by briefly holding back the program's incoming packets whenever it exceeds its budget, so the sender slows down. The average lands near the limit but is less smooth; video calls and games may stutter under a tight cap.",
                     )
                     .color(C_DIM)
                     .small(),
                 );
                 if dlg.targets.len() > 1 {
-                    ui.label(RichText::new("Each program gets its own cap of this size.").color(C_DIM).small());
+                    ui.label(RichText::new("Each program gets its own caps of this size.").color(C_DIM).small());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("Apply limit").fill(C_WARN.gamma_multiply(0.4))).clicked() {
-                        actions.push(Action::SetLimit(dlg.targets.clone(), dlg.input.to_bytes()));
+                    let up = if dlg.up_on { dlg.up.to_bytes() } else { 0 };
+                    let down = if dlg.down_on { dlg.down.to_bytes() } else { 0 };
+                    let any = up > 0 || down > 0;
+                    if ui
+                        .add_enabled(any, egui::Button::new("Apply").fill(C_WARN.gamma_multiply(0.4)))
+                        .on_disabled_hover_text("Tick Upload or Download and enter a value above zero")
+                        .clicked()
+                    {
+                        actions.push(Action::SetLimit(dlg.targets.clone(), up, down));
                         close = true;
                     }
-                    if !existing.is_empty() && ui.button("Remove limit").clicked() {
+                    if !existing.is_empty() && ui.button("Remove limits").clicked() {
                         for p in &existing {
                             actions.push(Action::ClearLimit(p.clone()));
                         }
@@ -1312,7 +1665,7 @@ impl App {
             });
     }
 
-    fn destinations_tab(&mut self, ui: &mut Ui, s: &State) {
+    fn destinations_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.label("Search:");
             ui.add(
@@ -1350,7 +1703,8 @@ impl App {
             .striped(true)
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(300.0))
+            .column(Column::initial(170.0))
+            .column(Column::initial(280.0))
             .column(Column::initial(150.0))
             .column(Column::initial(90.0))
             .column(Column::initial(90.0))
@@ -1359,14 +1713,57 @@ impl App {
             .header(22.0, |mut h| {
                 header(
                     &mut h,
-                    &["Host", "Address", "Received", "Sent", "Last seen", "Apps"],
+                    &[
+                        "Block",
+                        "Host",
+                        "Address",
+                        "Received",
+                        "Sent",
+                        "Last seen",
+                        "Apps",
+                    ],
                 );
             })
             .body(|body| {
-                body.rows(20.0, rows.len(), |mut row| {
+                body.rows(22.0, rows.len(), |mut row| {
                     let (r, host) = &rows[row.index()];
+                    let named = *host != r.ip.to_string();
                     row.col(|ui| {
-                        if *host == r.ip.to_string() {
+                        if s.blocked_ips.contains(&r.ip) {
+                            ui.label(RichText::new("blocked").color(C_BAD).small());
+                        } else {
+                            if ui
+                                .add(egui::Button::new("IP").small())
+                                .on_hover_text(format!("Block all traffic to and from {}", r.ip))
+                                .clicked()
+                            {
+                                actions.push(Action::BlockIp(r.ip.to_string(), host.clone()));
+                            }
+                            if named {
+                                if let Some(d) = crate::domains::normalise(host) {
+                                    let already = s
+                                        .blocked_domains
+                                        .iter()
+                                        .any(|b| crate::domains::matches(&d, b));
+                                    if already {
+                                        ui.label(
+                                            RichText::new("domain blocked").color(C_BAD).small(),
+                                        );
+                                    } else if ui
+                                        .add(egui::Button::new("domain").small())
+                                        .on_hover_text(format!(
+                                            "Block {d} and every address it resolves to"
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::BlockDomain(d));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    row.col(|ui| {
+                        if !named {
                             ui.label(RichText::new("(no name)").color(C_DIM));
                         } else {
                             ui.label(host);
@@ -1454,7 +1851,7 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This deletes every block rule, the lockdown rule and every upload speed limit that Reeper installed in Windows.");
+                    ui.label("This deletes every program, address and domain block, the lockdown rule, every speed limit and Reeper's hosts-file entries.");
                     ui.horizontal(|ui| {
                         if ui.button("Remove everything").clicked() {
                             actions.push(Action::RemoveAll);
@@ -1471,7 +1868,73 @@ impl App {
         let blocked = self.rules.blocked.clone();
         let limits = self.rules.limits.clone();
         let global = self.rules.global_up_limit;
+        let global_down = self.rules.global_down_limit;
+        let blocked_ips = self.rules.blocked_ips.clone();
+        let blocked_domains = self.rules.blocked_domains.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Blocked addresses and domains ({})",
+                    blocked_ips.len() + blocked_domains.len()
+                ))
+                .strong(),
+            );
+            ui.label(
+                RichText::new("An address block stops every program talking to that IP or range (e.g. 203.0.113.0/24). A domain block resolves the name now, blocks those addresses, adds a hosts-file entry, and keeps blocking any new address Windows resolves for the domain or its subdomains.")
+                    .color(C_DIM)
+                    .small(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.block_input)
+                        .desired_width(320.0)
+                        .hint_text("IP address, range (CIDR) or domain name"),
+                );
+                let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add(egui::Button::new("Block").fill(C_BAD.gamma_multiply(0.5))).clicked() || submit {
+                    let text = std::mem::take(&mut self.block_input);
+                    actions.push(Action::BlockTyped(text));
+                }
+                ui.label(RichText::new("The Destinations tab also has Block buttons on every host.").color(C_DIM).small());
+            });
+            for r in &blocked_ips {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        if ui.button("Unblock").clicked() {
+                            actions.push(Action::UnblockIp(r.target.clone()));
+                        }
+                        ui.label(RichText::new(&r.target).strong().monospace());
+                        if !r.note.is_empty() && r.note != r.target {
+                            ui.label(RichText::new(&r.note).color(C_DIM));
+                        }
+                    });
+                });
+            }
+            for d in &blocked_domains {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        if ui.button("Unblock").clicked() {
+                            actions.push(Action::UnblockDomain(d.domain.clone()));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&d.domain).strong());
+                            let hosts = if d.hosts { "hosts entry" } else { "no hosts entry" };
+                            ui.label(
+                                RichText::new(format!("{} address(es) blocked · {hosts}", d.ips.len()))
+                                    .color(C_DIM)
+                                    .small(),
+                            )
+                            .on_hover_text(d.ips.join("\n"));
+                        });
+                    });
+                });
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
             ui.label(RichText::new(format!("Blocked programs ({})", blocked.len())).strong());
             ui.label(
                 RichText::new("Blocked programs cannot open any inbound or outbound connection. Rules live in the Windows Filtering Platform and survive reboots.")
@@ -1507,9 +1970,9 @@ impl App {
 
             ui.add_space(12.0);
             ui.separator();
-            ui.label(RichText::new(format!("Upload speed limits ({})", limits.len())).strong());
+            ui.label(RichText::new(format!("Speed limits ({})", limits.len())).strong());
             ui.label(
-                RichText::new("Caps how fast a program may send data, using Windows policy-based QoS. Download speed cannot be limited without a kernel driver. Limits persist until removed here.")
+                RichText::new("Upload caps use Windows policy-based QoS. Download caps hold back a program's incoming packets whenever it runs over budget, which keeps the average near the limit but is less smooth. Limits persist until removed here.")
                     .color(C_DIM)
                     .small(),
             );
@@ -1517,7 +1980,7 @@ impl App {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("Whole PC:").strong());
+                    ui.label(RichText::new("Whole PC upload:").strong());
                     match global {
                         Some(b) => {
                             ui.label(RichText::new(fmt_limit(b)).color(C_WARN).monospace());
@@ -1540,10 +2003,35 @@ impl App {
                             .small(),
                     );
                 });
+                ui.horizontal(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new("Whole PC download:").strong());
+                    match global_down {
+                        Some(b) => {
+                            ui.label(RichText::new(fmt_limit(b)).color(C_WARN).monospace());
+                            if ui.button("Remove").clicked() {
+                                actions.push(Action::SetGlobalDownLimit(None));
+                            }
+                            ui.label(RichText::new("change to").color(C_DIM));
+                        }
+                        None => {
+                            ui.label(RichText::new("no limit").color(C_DIM));
+                        }
+                    }
+                    self.global_down_input.show(ui, "global_down_unit");
+                    if ui.button("Apply").clicked() {
+                        actions.push(Action::SetGlobalDownLimit(Some(self.global_down_input.to_bytes())));
+                    }
+                    ui.label(
+                        RichText::new("Counts every program's incoming data together.")
+                            .color(C_DIM)
+                            .small(),
+                    );
+                });
             });
             if limits.is_empty() {
                 ui.label(
-                    RichText::new("No per-program limits. Tick programs on the Apps tab and press “Limit upload speed…”, or use the “set…” button in the Up limit column.")
+                    RichText::new("No per-program limits. Tick programs on the Apps tab and press “Limit speed…”, or use the “set…” button in the Speed limit column.")
                         .color(C_DIM),
                 );
             }
@@ -1555,12 +2043,16 @@ impl App {
                             actions.push(Action::ClearLimit(l.path.clone()));
                         }
                         if ui.button("Change…").clicked() {
-                            self.limit_dialog = Some(LimitDialog {
-                                targets: vec![(l.path.clone(), l.name.clone())],
-                                input: LimitInput::from_bytes(Some(l.up_bytes_per_sec)),
-                            });
+                            self.limit_dialog = Some(LimitDialog::new(
+                                vec![(l.path.clone(), l.name.clone())],
+                                Some((l.up_bytes_per_sec, l.down_bytes_per_sec)),
+                            ));
                         }
-                        ui.label(RichText::new(fmt_limit(l.up_bytes_per_sec)).color(C_WARN).monospace());
+                        ui.label(
+                            RichText::new(fmt_limits(l.up_bytes_per_sec, l.down_bytes_per_sec))
+                                .color(C_WARN)
+                                .monospace(),
+                        );
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&l.name).strong());
                             ui.label(RichText::new(&l.path).color(C_DIM).small());

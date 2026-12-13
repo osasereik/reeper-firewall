@@ -3,11 +3,13 @@
 //! Reeper Firewall and Traffic Management: a lightweight Windows firewall and network usage monitor.
 
 mod app;
+mod domains;
 mod firewall;
 mod monitor;
 mod shaper;
 mod state;
 mod store;
+mod throttle;
 mod util;
 
 fn main() {
@@ -43,6 +45,7 @@ fn main() {
 
     let usage = store::UsageDb::load();
     let shared = state::State::new(usage);
+    let throttle = throttle::Throttle::start();
     monitor::start(shared.clone());
 
     let options = eframe::NativeOptions {
@@ -55,7 +58,7 @@ fn main() {
     let result = eframe::run_native(
         "Reeper Firewall and Traffic Management",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, shared, start_tab)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, shared, throttle, start_tab)))),
     );
     monitor::stop();
     if let Err(e) = result {

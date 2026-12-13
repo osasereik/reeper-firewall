@@ -115,6 +115,14 @@ pub struct State {
     /// Lower-cased paths of apps currently blocked by the firewall.
     pub blocked: HashSet<String>,
     pub lockdown: bool,
+    /// Blocked addresses (direct rules and those learned for blocked domains), for display.
+    pub blocked_ips: HashSet<IpAddr>,
+    /// Blocked domain names (lower-case); the monitor watches DNS answers for them.
+    pub blocked_domains: Vec<String>,
+    /// (domain, ip) pairs the monitor saw resolved for a blocked domain; the UI thread installs filters.
+    pub domain_hits: Vec<(String, IpAddr)>,
+    /// App keys whose downloads are being held back right now.
+    pub throttled: HashSet<String>,
 
     pub total_down_rate: f64,
     pub total_up_rate: f64,
@@ -165,6 +173,10 @@ impl State {
             local_ips: HashSet::new(),
             blocked: HashSet::new(),
             lockdown: false,
+            blocked_ips: HashSet::new(),
+            blocked_domains: Vec::new(),
+            domain_hits: Vec::new(),
+            throttled: HashSet::new(),
             total_down_rate: 0.0,
             total_up_rate: 0.0,
             session_down: 0,

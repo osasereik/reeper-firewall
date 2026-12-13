@@ -37,8 +37,32 @@ pub struct Rule {
 pub struct Limit {
     pub path: String,
     pub name: String,
-    /// Upload cap in bytes per second.
+    /// Upload cap in bytes per second (0 = none).
+    #[serde(default)]
     pub up_bytes_per_sec: u64,
+    /// Download cap in bytes per second (0 = none).
+    #[serde(default)]
+    pub down_bytes_per_sec: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IpRule {
+    /// Address or CIDR range, canonical form.
+    pub target: String,
+    /// Where it came from (host name, app) for display.
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DomainRule {
+    pub domain: String,
+    /// Addresses blocked for it so far.
+    #[serde(default)]
+    pub ips: Vec<String>,
+    /// Whether the hosts-file entry was written.
+    #[serde(default)]
+    pub hosts: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -53,6 +77,12 @@ pub struct Rules {
     /// Upload cap for the whole PC, bytes per second.
     #[serde(default)]
     pub global_up_limit: Option<u64>,
+    #[serde(default)]
+    pub global_down_limit: Option<u64>,
+    #[serde(default)]
+    pub blocked_ips: Vec<IpRule>,
+    #[serde(default)]
+    pub blocked_domains: Vec<DomainRule>,
 }
 
 impl Rules {
@@ -88,26 +118,74 @@ impl Rules {
         self.blocked.retain(|r| r.path.to_lowercase() != p);
     }
 
-    pub fn limit_for(&self, path: &str) -> Option<u64> {
+    /// (upload, download) caps in bytes/s, 0 = none.
+    pub fn limit_for(&self, path: &str) -> Option<(u64, u64)> {
         let p = path.to_lowercase();
         self.limits
             .iter()
             .find(|l| l.path.to_lowercase() == p)
-            .map(|l| l.up_bytes_per_sec)
+            .map(|l| (l.up_bytes_per_sec, l.down_bytes_per_sec))
     }
 
-    pub fn set_limit(&mut self, path: &str, name: &str, up_bytes_per_sec: u64) {
-        self.clear_limit(path);
-        self.limits.push(Limit {
-            path: path.to_string(),
-            name: name.to_string(),
-            up_bytes_per_sec,
-        });
-    }
-
-    pub fn clear_limit(&mut self, path: &str) {
+    fn limit_entry(&mut self, path: &str, name: &str) -> &mut Limit {
         let p = path.to_lowercase();
-        self.limits.retain(|l| l.path.to_lowercase() != p);
+        let idx = match self.limits.iter().position(|l| l.path.to_lowercase() == p) {
+            Some(i) => i,
+            None => {
+                self.limits.push(Limit {
+                    path: path.to_string(),
+                    name: name.to_string(),
+                    up_bytes_per_sec: 0,
+                    down_bytes_per_sec: 0,
+                });
+                self.limits.len() - 1
+            }
+        };
+        &mut self.limits[idx]
+    }
+
+    pub fn set_up_limit(&mut self, path: &str, name: &str, bytes_per_sec: u64) {
+        self.limit_entry(path, name).up_bytes_per_sec = bytes_per_sec;
+        self.limits
+            .retain(|l| l.up_bytes_per_sec > 0 || l.down_bytes_per_sec > 0);
+    }
+
+    pub fn set_down_limit(&mut self, path: &str, name: &str, bytes_per_sec: u64) {
+        self.limit_entry(path, name).down_bytes_per_sec = bytes_per_sec;
+        self.limits
+            .retain(|l| l.up_bytes_per_sec > 0 || l.down_bytes_per_sec > 0);
+    }
+
+    pub fn has_ip(&self, target: &str) -> bool {
+        self.blocked_ips
+            .iter()
+            .any(|r| r.target.eq_ignore_ascii_case(target))
+    }
+
+    pub fn add_ip(&mut self, target: &str, note: &str) {
+        if !self.has_ip(target) {
+            self.blocked_ips.push(IpRule {
+                target: target.to_string(),
+                note: note.to_string(),
+            });
+        }
+    }
+
+    pub fn remove_ip(&mut self, target: &str) {
+        self.blocked_ips
+            .retain(|r| !r.target.eq_ignore_ascii_case(target));
+    }
+
+    pub fn domain_mut(&mut self, domain: &str) -> Option<&mut DomainRule> {
+        self.blocked_domains.iter_mut().find(|d| d.domain == domain)
+    }
+
+    pub fn has_domain(&self, domain: &str) -> bool {
+        self.blocked_domains.iter().any(|d| d.domain == domain)
+    }
+
+    pub fn remove_domain(&mut self, domain: &str) {
+        self.blocked_domains.retain(|d| d.domain != domain);
     }
 }
 

@@ -187,6 +187,19 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                         }
                     }
                     NetEvent::Dns { ip, name } => {
+                        if let Some(d) = s
+                            .blocked_domains
+                            .iter()
+                            .find(|d| crate::domains::matches(&name, d))
+                            .cloned()
+                        {
+                            if !s.blocked_ips.contains(&ip)
+                                && !s.domain_hits.iter().any(|(_, i)| *i == ip)
+                                && s.domain_hits.len() < 256
+                            {
+                                s.domain_hits.push((d, ip));
+                            }
+                        }
                         s.dns.insert(ip, name);
                     }
                 }

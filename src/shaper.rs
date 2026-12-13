@@ -118,7 +118,7 @@ impl Shaper {
             return;
         }
         let mut script = String::from(PRELUDE);
-        for l in limits {
+        for l in limits.iter().filter(|l| l.up_bytes_per_sec > 0) {
             script.push('\n');
             script.push_str(&set_script(&l.path, l.up_bytes_per_sec));
         }

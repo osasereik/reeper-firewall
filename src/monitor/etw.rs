@@ -75,6 +75,9 @@ pub fn start(tx: Sender<NetEvent>) -> Result<UserTrace, String> {
             };
             let saddr: IpAddr = p.try_parse("saddr").unwrap_or(daddr);
             let proc = cache.lock().get(pid);
+            if !outbound {
+                crate::throttle::note_inbound(&proc.key, size as u64);
+            }
             let _ = tx_net.send(NetEvent::Traffic {
                 proc,
                 bytes: size as u64,
