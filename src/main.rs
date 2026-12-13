@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! HyNetFlex: a lightweight Windows firewall and network usage monitor.
+//! Reeper Firewall and Traffic Management: a lightweight Windows firewall and network usage monitor.
 
 mod app;
 mod firewall;
 mod monitor;
+mod shaper;
 mod state;
 mod store;
 mod util;
@@ -19,7 +20,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "HyNetFlex\n  (no args)      launch the GUI (asks for administrator rights)\n  --no-elevate   launch without asking for administrator rights (view only)\n  --tab <name>   start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot     print the current connection table and exit"
+            "Reeper Firewall and Traffic Management\n  (no args)      launch the GUI (asks for administrator rights)\n  --no-elevate   launch without asking for administrator rights (view only)\n  --tab <name>   start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot     print the current connection table and exit"
         );
         return;
     }
@@ -27,7 +28,10 @@ fn main() {
     // Blocking (WFP) and per-app traffic accounting (ETW) both need administrator
     // rights, so offer the UAC prompt once. If it is declined, keep going in a
     // view-only mode rather than refusing to start.
-    if !util::is_admin() && !args.iter().any(|a| a == "--no-elevate") && util::relaunch_elevated(&[]) {
+    if !util::is_admin()
+        && !args.iter().any(|a| a == "--no-elevate")
+        && util::relaunch_elevated(&[])
+    {
         return;
     }
 
@@ -43,19 +47,19 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("HyNetFlex")
+            .with_title("Reeper Firewall and Traffic Management")
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([760.0, 440.0]),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "HyNetFlex",
+        "Reeper Firewall and Traffic Management",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, shared, start_tab)))),
     );
     monitor::stop();
     if let Err(e) = result {
-        eprintln!("HyNetFlex failed to start the window: {e}");
+        eprintln!("Reeper failed to start the window: {e}");
         std::process::exit(1);
     }
 }
@@ -66,10 +70,16 @@ fn snapshot() {
     let mut cache = monitor::procs::ProcCache::new(Duration::from_secs(60));
     let conns = monitor::conns::snapshot();
     println!("admin: {}", util::is_admin());
-    println!("{:<6} {:<28} {:<5} {:<24} {:<24} {}", "PID", "APP", "PROTO", "LOCAL", "REMOTE", "STATE");
+    println!(
+        "{:<6} {:<28} {:<5} {:<24} {:<24} {}",
+        "PID", "APP", "PROTO", "LOCAL", "REMOTE", "STATE"
+    );
     for c in &conns {
         let ident = cache.get(c.pid);
-        let remote = c.remote.map(|r| r.to_string()).unwrap_or_else(|| "-".into());
+        let remote = c
+            .remote
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "-".into());
         println!(
             "{:<6} {:<28} {:<5} {:<24} {:<24} {}",
             c.pid,

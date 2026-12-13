@@ -18,7 +18,7 @@ const LOCKDOWN_KEYS: [GUID; 2] = [
     GUID::from_u128(0x6b1a8e34_8f0d_4a3e_9c4e_0d2c9a7f1b02),
 ];
 /// `data1` of every per-app filter key, so we can recognise our own filters.
-const APP_FILTER_TAG: u32 = 0x4859_4e46; // "HYNF"
+const APP_FILTER_TAG: u32 = 0x4859_4e46; // "HYNF": legacy tag, kept so existing filter keys stay stable
 
 const LAYERS: [(GUID, &str); 4] = [
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "outbound IPv4"),
@@ -81,14 +81,15 @@ pub struct Listed {
 
 impl Firewall {
     pub fn open() -> Result<Self, String> {
-        let name = to_wide("HyNetFlex");
-        let desc = to_wide("HyNetFlex firewall session");
+        let name = to_wide("Reeper");
+        let desc = to_wide("Reeper firewall session");
         let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
         session.displayData.name = name.as_ptr() as *mut u16;
         session.displayData.description = desc.as_ptr() as *mut u16;
         session.txnWaitTimeoutInMSec = 5000;
         let mut engine: HANDLE = null_mut();
-        let r = unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) };
+        let r =
+            unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) };
         if r != 0 {
             return Err(err("FwpmEngineOpen0", r));
         }
@@ -99,8 +100,8 @@ impl Firewall {
     }
 
     fn ensure_provider(&self) -> Result<(), String> {
-        let name = to_wide("HyNetFlex");
-        let desc = to_wide("HyNetFlex application firewall");
+        let name = to_wide("Reeper");
+        let desc = to_wide("Reeper application firewall");
         let mut p: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
         p.providerKey = PROVIDER_KEY;
         p.displayData.name = name.as_ptr() as *mut u16;
@@ -115,8 +116,8 @@ impl Firewall {
     }
 
     fn ensure_sublayer(&self) -> Result<(), String> {
-        let name = to_wide("HyNetFlex rules");
-        let desc = to_wide("Per-application block rules managed by HyNetFlex");
+        let name = to_wide("Reeper rules");
+        let desc = to_wide("Per-application block rules managed by Reeper");
         let mut provider_key = PROVIDER_KEY;
         let mut s: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
         s.subLayerKey = SUBLAYER_KEY;
@@ -199,13 +200,21 @@ impl Firewall {
             cond.matchType = FWP_MATCH_EQUAL;
             cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
             cond.conditionValue.Anonymous.byteBlob = app_id;
-            let name = format!("HyNetFlex: block {short} ({label})");
-            if let Err(e) = self.add_filter(filter_key(&app_key, i), *layer, &name, path, Some(&mut cond)) {
+            let name = format!("Reeper: block {short} ({label})");
+            if let Err(e) = self.add_filter(
+                filter_key(&app_key, i),
+                *layer,
+                &name,
+                path,
+                Some(&mut cond),
+            ) {
                 result = Err(e);
                 break;
             }
         }
-        unsafe { FwpmFreeMemory0(&mut app_id as *mut *mut FWP_BYTE_BLOB as *mut *mut core::ffi::c_void) };
+        unsafe {
+            FwpmFreeMemory0(&mut app_id as *mut *mut FWP_BYTE_BLOB as *mut *mut core::ffi::c_void)
+        };
         if result.is_err() {
             let _ = self.unblock_app(path);
         }
@@ -230,14 +239,14 @@ impl Firewall {
             self.add_filter(
                 LOCKDOWN_KEYS[0],
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                "HyNetFlex: lockdown (outbound IPv4)",
+                "Reeper: lockdown (outbound IPv4)",
                 "LOCKDOWN",
                 None,
             )?;
             self.add_filter(
                 LOCKDOWN_KEYS[1],
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                "HyNetFlex: lockdown (outbound IPv6)",
+                "Reeper: lockdown (outbound IPv6)",
                 "LOCKDOWN",
                 None,
             )
@@ -261,7 +270,9 @@ impl Firewall {
             let r = unsafe { FwpmFilterEnum0(self.engine, eh, 256, &mut entries, &mut n) };
             if r != 0 || n == 0 || entries.is_null() {
                 if !entries.is_null() {
-                    unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut core::ffi::c_void) };
+                    unsafe {
+                        FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut core::ffi::c_void)
+                    };
                 }
                 break;
             }
@@ -282,8 +293,13 @@ impl Firewall {
                             lockdown: true,
                         });
                     }
-                } else if !path.is_empty() && !out.iter().any(|l| l.path.eq_ignore_ascii_case(&path)) {
-                    out.push(Listed { path, lockdown: false });
+                } else if !path.is_empty()
+                    && !out.iter().any(|l| l.path.eq_ignore_ascii_case(&path))
+                {
+                    out.push(Listed {
+                        path,
+                        lockdown: false,
+                    });
                 }
             }
             unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut core::ffi::c_void) };

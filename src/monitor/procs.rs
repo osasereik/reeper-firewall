@@ -80,7 +80,8 @@ impl ProcCache {
         let ident = Arc::new(ident_for(pid));
         self.map.insert(pid, (ident.clone(), now));
         if self.map.len() > 4096 {
-            self.map.retain(|_, (_, at)| now.duration_since(*at) < self.ttl);
+            self.map
+                .retain(|_, (_, at)| now.duration_since(*at) < self.ttl);
         }
         ident
     }
@@ -88,7 +89,8 @@ impl ProcCache {
     /// Forget PIDs no longer alive (call with the set of PIDs from the connection table).
     pub fn retain_pids(&mut self, alive: &std::collections::HashSet<u32>) {
         let now = Instant::now();
-        self.map
-            .retain(|pid, (_, at)| alive.contains(pid) || now.duration_since(*at) < Duration::from_secs(10));
+        self.map.retain(|pid, (_, at)| {
+            alive.contains(pid) || now.duration_since(*at) < Duration::from_secs(10)
+        });
     }
 }

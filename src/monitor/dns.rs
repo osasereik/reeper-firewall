@@ -22,7 +22,7 @@ pub fn start() -> Resolver {
         let req_rx = req_rx.clone();
         let res_tx = res_tx.clone();
         std::thread::Builder::new()
-            .name(format!("hynetflex-rdns-{i}"))
+            .name(format!("reeper-rdns-{i}"))
             .spawn(move || loop {
                 let next = req_rx.lock().recv();
                 let Ok(ip) = next else { break };

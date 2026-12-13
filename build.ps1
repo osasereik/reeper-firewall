@@ -1,4 +1,4 @@
-# Build HyNetFlex.  Usage:  .\build.ps1 [-Release] [-Run]
+# Build Reeper Firewall and Traffic Management.  Usage:  .\build.ps1 [-Release] [-Run]
 #
 # Works with either the MSVC or the GNU Rust toolchain. For the GNU toolchain it
 # puts a MinGW-w64 `bin` directory on PATH (needed for dlltool/as), looking in
@@ -20,6 +20,6 @@ if ($Release) { $cargoArgs += "--release" }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Run) {
-    $exe = if ($Release) { ".\target\release\hynetflex.exe" } else { ".\target\debug\hynetflex.exe" }
+    $exe = if ($Release) { ".\target\release\reeper.exe" } else { ".\target\debug\reeper.exe" }
     Start-Process -FilePath $exe
 }

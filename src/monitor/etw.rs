@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use super::procs::ProcCache;
 use crate::state::ProcIdent;
 
-pub const TRACE_NAME: &str = "HyNetFlex-Network";
+pub const TRACE_NAME: &str = "Reeper-Network";
 const KERNEL_NETWORK: &str = "7DD42A49-5329-4832-8DFD-43D979153A88";
 const DNS_CLIENT: &str = "1C95126E-7EEA-49A9-A3FE-A378B03DDB4D";
 

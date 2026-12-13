@@ -110,7 +110,10 @@ pub fn snapshot() -> Vec<RawConn> {
 
     let t6 = fetch_table(AF_INET6, true);
     for r in unsafe { rows::<MIB_TCP6ROW_OWNER_PID>(&t6) } {
-        let local = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)), port(r.dwLocalPort));
+        let local = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+            port(r.dwLocalPort),
+        );
         let remote = if r.dwState == 2 {
             None
         } else {
@@ -147,7 +150,10 @@ pub fn snapshot() -> Vec<RawConn> {
         out.push(RawConn {
             pid: r.dwOwningPid,
             tcp: false,
-            local: SocketAddr::new(IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)), port(r.dwLocalPort)),
+            local: SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+                port(r.dwLocalPort),
+            ),
             remote: None,
             state: "UDP",
         });

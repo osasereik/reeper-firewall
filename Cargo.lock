@@ -938,25 +938,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
-name = "hynetflex"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "dns-lookup",
- "eframe",
- "egui",
- "egui_extras",
- "env_logger",
- "ferrisetw",
- "log",
- "parking_lot 0.13.0",
- "rfd",
- "serde",
- "serde_json",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2000,6 +1981,25 @@ checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "reeper"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "dns-lookup",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "env_logger",
+ "ferrisetw",
+ "log",
+ "parking_lot 0.13.0",
+ "rfd",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

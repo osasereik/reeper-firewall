@@ -7,8 +7,15 @@ use serde::{Deserialize, Serialize};
 
 fn data_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("HyNetFlex");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = base.join("Reeper");
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        // Carry over data saved under the app's previous name.
+        let old = base.join("HyNetFlex");
+        for f in ["rules.json", "usage.json"] {
+            let _ = std::fs::copy(old.join(f), dir.join(f));
+        }
+    }
     dir
 }
 
@@ -26,12 +33,26 @@ pub struct Rule {
     pub name: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub path: String,
+    pub name: String,
+    /// Upload cap in bytes per second.
+    pub up_bytes_per_sec: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Rules {
     #[serde(default)]
     pub blocked: Vec<Rule>,
     #[serde(default)]
     pub lockdown: bool,
+    /// Per-program upload limits (Windows QoS policies).
+    #[serde(default)]
+    pub limits: Vec<Limit>,
+    /// Upload cap for the whole PC, bytes per second.
+    #[serde(default)]
+    pub global_up_limit: Option<u64>,
 }
 
 impl Rules {
@@ -66,6 +87,28 @@ impl Rules {
         let p = path.to_lowercase();
         self.blocked.retain(|r| r.path.to_lowercase() != p);
     }
+
+    pub fn limit_for(&self, path: &str) -> Option<u64> {
+        let p = path.to_lowercase();
+        self.limits
+            .iter()
+            .find(|l| l.path.to_lowercase() == p)
+            .map(|l| l.up_bytes_per_sec)
+    }
+
+    pub fn set_limit(&mut self, path: &str, name: &str, up_bytes_per_sec: u64) {
+        self.clear_limit(path);
+        self.limits.push(Limit {
+            path: path.to_string(),
+            name: name.to_string(),
+            up_bytes_per_sec,
+        });
+    }
+
+    pub fn clear_limit(&mut self, path: &str) {
+        let p = path.to_lowercase();
+        self.limits.retain(|l| l.path.to_lowercase() != p);
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -97,7 +140,15 @@ impl UsageDb {
         }
     }
 
-    pub fn add(&mut self, day: &str, key: &str, name: &str, path: &str, down: u64, up: u64) -> (u64, u64) {
+    pub fn add(
+        &mut self,
+        day: &str,
+        key: &str,
+        name: &str,
+        path: &str,
+        down: u64,
+        up: u64,
+    ) -> (u64, u64) {
         let entry = self
             .days
             .entry(day.to_string())

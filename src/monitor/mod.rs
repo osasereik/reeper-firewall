@@ -27,7 +27,7 @@ pub fn start(shared: Shared) {
     {
         let shared = shared.clone();
         std::thread::Builder::new()
-            .name("hynetflex-etw".into())
+            .name("reeper-etw".into())
             .spawn(move || match etw::start(tx) {
                 Ok(trace) => {
                     let _ = TRACE.set(Mutex::new(Some(trace)));
@@ -43,7 +43,7 @@ pub fn start(shared: Shared) {
     }
 
     std::thread::Builder::new()
-        .name("hynetflex-poll".into())
+        .name("reeper-poll".into())
         .spawn(move || poll_loop(shared, rx))
         .expect("spawn poll thread");
 }
@@ -161,11 +161,12 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                             app.acc_down += bytes;
                         }
                         app.last_seen = now;
-                        let remote = if s.local_ips.contains(&daddr) && !s.local_ips.contains(&saddr) {
-                            saddr
-                        } else {
-                            daddr
-                        };
+                        let remote =
+                            if s.local_ips.contains(&daddr) && !s.local_ips.contains(&saddr) {
+                                saddr
+                            } else {
+                                daddr
+                            };
                         if !remote.is_loopback() && !remote.is_unspecified() {
                             let r = s.remotes.entry(remote).or_insert_with(|| RemoteInfo {
                                 ip: remote,
@@ -253,7 +254,8 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
 
             // Keep the remotes map bounded.
             if s.remotes.len() > 3000 {
-                let mut v: Vec<(IpAddr, Instant)> = s.remotes.iter().map(|(k, r)| (*k, r.last_seen)).collect();
+                let mut v: Vec<(IpAddr, Instant)> =
+                    s.remotes.iter().map(|(k, r)| (*k, r.last_seen)).collect();
                 v.sort_by_key(|(_, t)| *t);
                 for (k, _) in v.into_iter().take(s.remotes.len() - 2000) {
                     s.remotes.remove(&k);
@@ -273,7 +275,9 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                     .iter()
                     .filter_map(|c| c.remote.map(|r| r.ip()))
                     .chain(s.remotes.keys().copied())
-                    .filter(|ip| is_public_ip(ip) && !s.dns.contains_key(ip) && !pending_dns.contains(ip))
+                    .filter(|ip| {
+                        is_public_ip(ip) && !s.dns.contains_key(ip) && !pending_dns.contains(ip)
+                    })
                     .collect();
                 cands.sort();
                 cands.dedup();

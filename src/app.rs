@@ -1,6 +1,6 @@
 //! egui user interface.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::firewall::Firewall;
+use crate::shaper::{Outcome, Shaper};
 use crate::state::{AppInfo, EtwStatus, Shared, State};
 use crate::store::Rules;
 use crate::util::{fmt_ago, fmt_bytes, fmt_rate};
@@ -39,9 +40,91 @@ enum AppSort {
 enum Action {
     Block(String, String),
     Unblock(String),
+    /// Block several programs at once: (path, name) pairs.
+    BlockMany(Vec<(String, String)>),
+    UnblockMany(Vec<String>),
     Lockdown(bool),
     RemoveAll,
     PickAndBlock,
+    /// Set an upload cap (bytes/s) on several programs: (path, name) pairs.
+    SetLimit(Vec<(String, String)>, u64),
+    ClearLimit(String),
+    SetGlobalLimit(Option<u64>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    KBs,
+    MBs,
+    Mbit,
+}
+
+impl Unit {
+    fn label(self) -> &'static str {
+        match self {
+            Unit::KBs => "KB/s",
+            Unit::MBs => "MB/s",
+            Unit::Mbit => "Mbit/s",
+        }
+    }
+    fn bytes(self) -> f64 {
+        match self {
+            Unit::KBs => 1024.0,
+            Unit::MBs => 1024.0 * 1024.0,
+            Unit::Mbit => 1_000_000.0 / 8.0,
+        }
+    }
+}
+
+/// A number + unit pair the user edits to express a speed.
+#[derive(Clone)]
+struct LimitInput {
+    value: f64,
+    unit: Unit,
+}
+
+impl LimitInput {
+    fn from_bytes(b: Option<u64>) -> Self {
+        match b {
+            Some(b) if b >= 1024 * 1024 => Self {
+                value: b as f64 / Unit::MBs.bytes(),
+                unit: Unit::MBs,
+            },
+            Some(b) => Self {
+                value: b as f64 / Unit::KBs.bytes(),
+                unit: Unit::KBs,
+            },
+            None => Self {
+                value: 500.0,
+                unit: Unit::KBs,
+            },
+        }
+    }
+    fn to_bytes(&self) -> u64 {
+        (self.value.max(0.0) * self.unit.bytes()).round() as u64
+    }
+    fn show(&mut self, ui: &mut Ui, id: &str) {
+        ui.add(
+            egui::DragValue::new(&mut self.value)
+                .range(0.0..=1_000_000.0)
+                .speed(1.0)
+                .max_decimals(1),
+        );
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(self.unit.label())
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for u in [Unit::KBs, Unit::MBs, Unit::Mbit] {
+                    ui.selectable_value(&mut self.unit, u, u.label());
+                }
+            });
+    }
+}
+
+/// The "set upload limit" pop-up.
+struct LimitDialog {
+    targets: Vec<(String, String)>,
+    input: LimitInput,
 }
 
 pub struct App {
@@ -49,9 +132,14 @@ pub struct App {
     fw: Option<Firewall>,
     fw_error: String,
     rules: Rules,
+    shaper: Shaper,
     tab: Tab,
     search: String,
     selected_app: Option<String>,
+    /// App keys ticked in the Apps table for bulk actions.
+    checked: HashSet<String>,
+    limit_dialog: Option<LimitDialog>,
+    global_limit_input: LimitInput,
     status: Option<(String, Instant, bool)>,
     show_inactive: bool,
     sort: AppSort,
@@ -60,8 +148,17 @@ pub struct App {
     confirm_remove_all: bool,
 }
 
+/// Human-readable upload cap, e.g. "500 KB/s".
+fn fmt_limit(b: u64) -> String {
+    fmt_rate(b as f64)
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shared: Shared, start_tab: Option<String>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Shared,
+        start_tab: Option<String>,
+    ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -84,6 +181,10 @@ impl App {
             fw,
             fw_error,
             rules: Rules::default(),
+            shaper: Shaper::new(),
+            checked: HashSet::new(),
+            limit_dialog: None,
+            global_limit_input: LimitInput::from_bytes(None),
             tab: match start_tab.as_deref() {
                 Some("apps") => Tab::Apps,
                 Some("connections") => Tab::Connections,
@@ -136,11 +237,65 @@ impl App {
         rules.save();
         {
             let mut s = app.shared.lock();
-            s.blocked = rules.blocked.iter().map(|r| r.path.to_lowercase()).collect();
+            s.blocked = rules
+                .blocked
+                .iter()
+                .map(|r| r.path.to_lowercase())
+                .collect();
             s.lockdown = rules.lockdown;
         }
+        // Re-create saved upload limits in Windows QoS (needs admin; fails quietly otherwise).
+        if app.fw.is_some() {
+            app.shaper.reconcile(&rules.limits, rules.global_up_limit);
+        }
+        app.global_limit_input = LimitInput::from_bytes(rules.global_up_limit);
         app.rules = rules;
         app
+    }
+
+    fn handle_outcome(&mut self, o: Outcome) {
+        match o {
+            Outcome::LimitSet {
+                path,
+                name,
+                up_bytes_per_sec,
+            } => {
+                self.rules.set_limit(&path, &name, up_bytes_per_sec);
+                self.rules.save();
+                self.notify(
+                    format!("Upload limit for {name}: {}", fmt_limit(up_bytes_per_sec)),
+                    false,
+                );
+            }
+            Outcome::LimitCleared { path } => {
+                self.rules.clear_limit(&path);
+                self.rules.save();
+                self.notify(
+                    format!(
+                        "Upload limit removed for {}",
+                        crate::util::file_name_of(&path)
+                    ),
+                    false,
+                );
+            }
+            Outcome::GlobalSet(b) => {
+                self.rules.global_up_limit = b;
+                self.rules.save();
+                match b {
+                    Some(b) => {
+                        self.notify(format!("PC-wide upload limit: {}", fmt_limit(b)), false)
+                    }
+                    None => self.notify("PC-wide upload limit removed", false),
+                }
+            }
+            Outcome::Reconciled => {}
+            Outcome::AllRemoved => {
+                self.rules.limits.clear();
+                self.rules.global_up_limit = None;
+                self.rules.save();
+            }
+            Outcome::Error(e) => self.notify(e, true),
+        }
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -152,42 +307,122 @@ impl App {
         self.notify(e, true);
     }
 
+    fn block_one(&mut self, path: &str, name: &str) -> Result<(), String> {
+        if path.is_empty() {
+            return Err(format!(
+                "{name} has no executable path and cannot be blocked."
+            ));
+        }
+        let fw = self
+            .fw
+            .as_ref()
+            .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
+        fw.block_app(path)?;
+        self.rules.add(path, name);
+        self.shared.lock().blocked.insert(path.to_lowercase());
+        Ok(())
+    }
+
+    fn unblock_one(&mut self, path: &str) -> Result<(), String> {
+        let fw = self
+            .fw
+            .as_ref()
+            .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
+        fw.unblock_app(path)?;
+        self.rules.remove(path);
+        self.shared.lock().blocked.remove(&path.to_lowercase());
+        Ok(())
+    }
+
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Block(path, name) => {
-                if path.is_empty() {
-                    self.notify("This process has no executable path and cannot be blocked.", true);
-                    return;
+            Action::Block(path, name) => match self.block_one(&path, &name) {
+                Ok(()) => {
+                    self.rules.save();
+                    self.notify(format!("Blocked {name}"), false);
                 }
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                match fw.block_app(&path) {
-                    Ok(()) => {
-                        self.rules.add(&path, &name);
-                        self.rules.save();
-                        self.shared.lock().blocked.insert(path.to_lowercase());
-                        self.notify(format!("Blocked {name}"), false);
+                Err(e) => self.notify(e, true),
+            },
+            Action::Unblock(path) => match self.unblock_one(&path) {
+                Ok(()) => {
+                    self.rules.save();
+                    let n = crate::util::file_name_of(&path);
+                    self.notify(format!("Unblocked {n}"), false);
+                }
+                Err(e) => self.notify(e, true),
+            },
+            Action::BlockMany(items) => {
+                let mut ok = 0;
+                let mut first_err = None;
+                for (path, name) in &items {
+                    match self.block_one(path, name) {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
-                    Err(e) => self.notify(e, true),
+                }
+                self.rules.save();
+                match first_err {
+                    None => self.notify(format!("Blocked {ok} program(s)"), false),
+                    Some(e) => self.notify(format!("Blocked {ok} of {}: {e}", items.len()), true),
                 }
             }
-            Action::Unblock(path) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                match fw.unblock_app(&path) {
-                    Ok(()) => {
-                        self.rules.remove(&path);
-                        self.rules.save();
-                        self.shared.lock().blocked.remove(&path.to_lowercase());
-                        let n = crate::util::file_name_of(&path);
-                        self.notify(format!("Unblocked {n}"), false);
+            Action::UnblockMany(paths) => {
+                let mut ok = 0;
+                let mut first_err = None;
+                for path in &paths {
+                    match self.unblock_one(path) {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
-                    Err(e) => self.notify(e, true),
                 }
+                self.rules.save();
+                match first_err {
+                    None => self.notify(format!("Allowed {ok} program(s)"), false),
+                    Some(e) => self.notify(format!("Allowed {ok} of {}: {e}", paths.len()), true),
+                }
+            }
+            Action::SetLimit(items, bytes) => {
+                if bytes == 0 {
+                    self.notify(
+                        "Enter a limit above zero (or remove the limit instead).",
+                        true,
+                    );
+                    return;
+                }
+                let mut n = 0;
+                for (path, name) in items {
+                    if path.is_empty() {
+                        self.notify(
+                            format!("{name} has no executable path and cannot be limited."),
+                            true,
+                        );
+                        continue;
+                    }
+                    self.shaper.set_limit(&path, &name, bytes);
+                    n += 1;
+                }
+                if n > 0 {
+                    self.notify(format!("Applying upload limit to {n} program(s)…"), false);
+                }
+            }
+            Action::ClearLimit(path) => {
+                self.shaper.clear_limit(&path);
+                self.notify("Removing upload limit…", false);
+            }
+            Action::SetGlobalLimit(b) => {
+                if b == Some(0) {
+                    self.notify(
+                        "Enter a limit above zero (or remove the limit instead).",
+                        true,
+                    );
+                    return;
+                }
+                self.shaper.set_global(b);
+                self.notify("Applying PC-wide upload limit…", false);
             }
             Action::Lockdown(on) => {
                 let Some(fw) = &self.fw else {
@@ -200,7 +435,10 @@ impl App {
                         self.rules.save();
                         self.shared.lock().lockdown = on;
                         if on {
-                            self.notify("Lockdown enabled: all new outbound connections are blocked.", true);
+                            self.notify(
+                                "Lockdown enabled: all new outbound connections are blocked.",
+                                true,
+                            );
                         } else {
                             self.notify("Lockdown disabled.", false);
                         }
@@ -213,6 +451,7 @@ impl App {
                     self.fw_unavailable();
                     return;
                 };
+                self.shaper.remove_all();
                 match fw.remove_all() {
                     Ok(()) => {
                         self.rules = Rules::default();
@@ -222,7 +461,7 @@ impl App {
                             s.blocked.clear();
                             s.lockdown = false;
                         }
-                        self.notify("All HyNetFlex firewall rules removed.", false);
+                        self.notify("All Reeper firewall rules removed.", false);
                     }
                     Err(e) => self.notify(e, true),
                 }
@@ -246,6 +485,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(1000));
         let mut actions: Vec<Action> = Vec::new();
+        for o in self.shaper.poll() {
+            self.handle_outcome(o);
+        }
 
         let shared = self.shared.clone();
         {
@@ -254,7 +496,8 @@ impl eframe::App for App {
             egui::Panel::top("top").show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("HyNetFlex").size(20.0).strong());
+                    ui.label(RichText::new("Reeper").size(20.0).strong())
+                        .on_hover_text("Reeper Firewall and Traffic Management");
                     ui.separator();
                     for (tab, label) in [
                         (Tab::Overview, "Overview"),
@@ -293,7 +536,8 @@ impl eframe::App for App {
                         ui.label(RichText::new("● Administrator").color(C_OK));
                     } else {
                         ui.label(
-                            RichText::new("● Not elevated: blocking and usage need admin").color(C_BAD),
+                            RichText::new("● Not elevated: blocking and usage need admin")
+                                .color(C_BAD),
                         );
                     }
                     ui.separator();
@@ -303,8 +547,11 @@ impl eframe::App for App {
                         }
                         EtwStatus::Running => {
                             ui.label(
-                                RichText::new(format!("Traffic capture: on ({} events)", s.events_seen))
-                                    .color(C_OK),
+                                RichText::new(format!(
+                                    "Traffic capture: on ({} events)",
+                                    s.events_seen
+                                ))
+                                .color(C_OK),
                             );
                         }
                         EtwStatus::Failed => {
@@ -315,7 +562,8 @@ impl eframe::App for App {
                     ui.separator();
                     if self.fw.is_some() {
                         ui.label(
-                            RichText::new(format!("Firewall: ready, {} blocked", s.blocked.len())).color(C_OK),
+                            RichText::new(format!("Firewall: ready, {} blocked", s.blocked.len()))
+                                .color(C_OK),
                         );
                     } else {
                         ui.label(RichText::new("Firewall: unavailable").color(C_BAD))
@@ -324,8 +572,16 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some((msg, at, is_err)) = &self.status {
                             if at.elapsed() < Duration::from_secs(8) {
-                                ui.label(RichText::new(msg).color(if *is_err { C_BAD } else { C_OK }));
+                                ui.label(RichText::new(msg).color(if *is_err {
+                                    C_BAD
+                                } else {
+                                    C_OK
+                                }));
                             }
+                        }
+                        if self.shaper.pending() > 0 {
+                            ui.spinner();
+                            ui.label(RichText::new("applying speed limit…").color(C_WARN));
                         }
                     });
                 });
@@ -392,8 +648,10 @@ fn block_button(ui: &mut Ui, app: &AppInfo, blocked: bool, actions: &mut Vec<Act
 }
 
 fn sparkline(ui: &mut Ui, s: &State) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 110.0),
+        egui::Sense::hover(),
+    );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, Color32::from_gray(28));
     let n = s.history.len();
@@ -407,7 +665,11 @@ fn sparkline(ui: &mut Ui, s: &State) {
         );
         return;
     }
-    let peak = s.history.iter().map(|(d, u)| d.max(*u)).fold(0.0f32, f32::max);
+    let peak = s
+        .history
+        .iter()
+        .map(|(d, u)| d.max(*u))
+        .fold(0.0f32, f32::max);
     let max = peak.max(1.0);
     let w = rect.width();
     let h = rect.height() - 8.0;
@@ -478,14 +740,24 @@ impl App {
 
     fn overview(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
         ui.horizontal_wrapped(|ui| {
-            stat_tile(ui, "Download now", fmt_rate(s.total_down_rate), C_DOWN, None);
+            stat_tile(
+                ui,
+                "Download now",
+                fmt_rate(s.total_down_rate),
+                C_DOWN,
+                None,
+            );
             stat_tile(ui, "Upload now", fmt_rate(s.total_up_rate), C_UP, None);
             stat_tile(
                 ui,
                 "Today",
                 fmt_bytes(s.today_down + s.today_up),
                 Color32::WHITE,
-                Some(format!("↓ {}   ↑ {}", fmt_bytes(s.today_down), fmt_bytes(s.today_up))),
+                Some(format!(
+                    "↓ {}   ↑ {}",
+                    fmt_bytes(s.today_down),
+                    fmt_bytes(s.today_up)
+                )),
             );
             let active = s.apps.values().filter(|a| a.active()).count();
             stat_tile(
@@ -505,15 +777,21 @@ impl App {
         ui.add_space(8.0);
 
         if s.etw_status == EtwStatus::Failed {
-            ui.colored_label(C_BAD, format!("Per-app traffic capture is off: {}", s.etw_error));
-            ui.label("Connections are still listed. Run HyNetFlex as administrator for data usage and blocking.");
+            ui.colored_label(
+                C_BAD,
+                format!("Per-app traffic capture is off: {}", s.etw_error),
+            );
+            ui.label("Connections are still listed. Run Reeper as administrator for data usage and blocking.");
             ui.add_space(6.0);
         }
 
         ui.columns(2, |cols| {
             cols[0].label(RichText::new("Top apps right now").strong());
-            let mut apps: Vec<&AppInfo> =
-                s.apps.values().filter(|a| a.down_rate + a.up_rate > 0.0).collect();
+            let mut apps: Vec<&AppInfo> = s
+                .apps
+                .values()
+                .filter(|a| a.down_rate + a.up_rate > 0.0)
+                .collect();
             apps.sort_by(|a, b| {
                 (b.down_rate + b.up_rate)
                     .partial_cmp(&(a.down_rate + a.up_rate))
@@ -528,8 +806,16 @@ impl App {
                     block_button(ui, a, blocked, actions);
                     ui.label(RichText::new(&a.name).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("↑ {}", fmt_rate(a.up_rate))).color(C_UP).monospace());
-                        ui.label(RichText::new(format!("↓ {}", fmt_rate(a.down_rate))).color(C_DOWN).monospace());
+                        ui.label(
+                            RichText::new(format!("↑ {}", fmt_rate(a.up_rate)))
+                                .color(C_UP)
+                                .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(format!("↓ {}", fmt_rate(a.down_rate)))
+                                .color(C_DOWN)
+                                .monospace(),
+                        );
                     });
                 });
             }
@@ -546,12 +832,30 @@ impl App {
                     ui.label(host_label(s, &r.ip))
                         .on_hover_text(format!("{}\nused by: {apps_list}", r.ip));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("↑ {}", fmt_bytes(r.up))).color(C_UP).monospace());
-                        ui.label(RichText::new(format!("↓ {}", fmt_bytes(r.down))).color(C_DOWN).monospace());
+                        ui.label(
+                            RichText::new(format!("↑ {}", fmt_bytes(r.up)))
+                                .color(C_UP)
+                                .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(format!("↓ {}", fmt_bytes(r.down)))
+                                .color(C_DOWN)
+                                .monospace(),
+                        );
                     });
                 });
             }
         });
+    }
+
+    /// Programs currently ticked in the Apps table that can be acted on.
+    fn checked_targets(&self, s: &State) -> Vec<(String, String)> {
+        self.checked
+            .iter()
+            .filter_map(|k| s.apps.get(k))
+            .filter(|a| !a.path.is_empty() && a.key != "system")
+            .map(|a| (a.path.clone(), a.name.clone()))
+            .collect()
     }
 
     fn apps_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
@@ -569,6 +873,43 @@ impl App {
             ui.selectable_value(&mut self.sort, AppSort::Today, "Today");
             ui.selectable_value(&mut self.sort, AppSort::Name, "Name");
         });
+
+        // Bulk actions for ticked rows.
+        self.checked.retain(|k| s.apps.contains_key(k));
+        let targets = self.checked_targets(s);
+        let n = targets.len();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{n} selected")).color(if n > 0 { Color32::WHITE } else { C_DIM }));
+            if ui
+                .add_enabled(n > 0, egui::Button::new("Block selected").fill(C_BAD.gamma_multiply(0.5)))
+                .on_hover_text("Cut internet access for every ticked program")
+                .clicked()
+            {
+                actions.push(Action::BlockMany(targets.clone()));
+            }
+            if ui
+                .add_enabled(n > 0, egui::Button::new("Allow selected"))
+                .on_hover_text("Remove the block from every ticked program")
+                .clicked()
+            {
+                actions.push(Action::UnblockMany(targets.iter().map(|(p, _)| p.clone()).collect()));
+            }
+            if ui
+                .add_enabled(n > 0, egui::Button::new("Limit upload speed…"))
+                .on_hover_text("Cap how fast the ticked programs may send data")
+                .clicked()
+            {
+                self.limit_dialog = Some(LimitDialog {
+                    targets: targets.clone(),
+                    input: LimitInput::from_bytes(targets.first().and_then(|(p, _)| self.rules.limit_for(p))),
+                });
+            }
+            if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
+                self.checked.clear();
+            }
+            ui.separator();
+            ui.label(RichText::new("Tick programs in the first column, or use the Status / Limit buttons on each row.").color(C_DIM).small());
+        });
         ui.add_space(4.0);
 
         let apps = self.sorted_apps(s);
@@ -578,6 +919,10 @@ impl App {
         let table_h = (ui.available_height() - detail_h).max(100.0);
 
         let mut clicked: Option<String> = None;
+        let mut toggled: Vec<String> = Vec::new();
+        let mut open_limit: Option<(String, String)> = None;
+        let checked = &self.checked;
+        let rules = &self.rules;
         ui.push_id("apps_table", |ui| {
             TableBuilder::new(ui)
                 .striped(true)
@@ -585,8 +930,10 @@ impl App {
                 .sense(egui::Sense::click())
                 .max_scroll_height(table_h)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(220.0).at_least(120.0))
+                .column(Column::exact(24.0))
+                .column(Column::initial(200.0).at_least(120.0))
                 .column(Column::initial(80.0))
+                .column(Column::initial(110.0))
                 .column(Column::initial(95.0))
                 .column(Column::initial(95.0))
                 .column(Column::initial(90.0))
@@ -595,9 +942,43 @@ impl App {
                 .column(Column::initial(55.0))
                 .column(Column::remainder())
                 .header(22.0, |mut h| {
+                    h.col(|ui| {
+                        // Tick / untick everything currently listed.
+                        let all = !apps.is_empty()
+                            && apps
+                                .iter()
+                                .filter(|a| !a.path.is_empty())
+                                .all(|a| checked.contains(&a.key));
+                        let mut v = all;
+                        if ui
+                            .checkbox(&mut v, "")
+                            .on_hover_text("Select all listed")
+                            .changed()
+                        {
+                            for a in &apps {
+                                if !a.path.is_empty()
+                                    && a.key != "system"
+                                    && checked.contains(&a.key) != v
+                                {
+                                    toggled.push(a.key.clone());
+                                }
+                            }
+                        }
+                    });
                     header(
                         &mut h,
-                        &["App", "Status", "Down/s", "Up/s", "Recv today", "Sent today", "Session", "Conns", "Path"],
+                        &[
+                            "App",
+                            "Status",
+                            "Up limit",
+                            "Down/s",
+                            "Up/s",
+                            "Recv today",
+                            "Sent today",
+                            "Session",
+                            "Conns",
+                            "Path",
+                        ],
                     );
                 })
                 .body(|body| {
@@ -606,6 +987,16 @@ impl App {
                         let is_sel = selected.as_deref() == Some(a.key.as_str());
                         row.set_selected(is_sel);
                         let blocked = s.blocked.contains(&a.key);
+                        let can_act = !a.path.is_empty() && a.key != "system";
+                        row.col(|ui| {
+                            let mut v = checked.contains(&a.key);
+                            if ui
+                                .add_enabled(can_act, egui::Checkbox::without_text(&mut v))
+                                .changed()
+                            {
+                                toggled.push(a.key.clone());
+                            }
+                        });
                         row.col(|ui| {
                             let txt = if a.active() {
                                 RichText::new(&a.name).strong()
@@ -616,7 +1007,35 @@ impl App {
                         });
                         row.col(|ui| block_button(ui, a, blocked, actions));
                         row.col(|ui| {
-                            ui.label(RichText::new(fmt_rate(a.down_rate)).color(C_DOWN).monospace());
+                            if !can_act {
+                                ui.label(RichText::new("n/a").color(C_DIM));
+                            } else if let Some(b) = rules.limit_for(&a.path) {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fmt_limit(b)).color(C_WARN),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text("Click to change or remove this upload limit")
+                                    .clicked()
+                                {
+                                    open_limit = Some((a.path.clone(), a.name.clone()));
+                                }
+                            } else if ui
+                                .add(egui::Button::new("set…").small())
+                                .on_hover_text("Cap upload speed for this program")
+                                .clicked()
+                            {
+                                open_limit = Some((a.path.clone(), a.name.clone()));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(fmt_rate(a.down_rate))
+                                    .color(C_DOWN)
+                                    .monospace(),
+                            );
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(fmt_rate(a.up_rate)).color(C_UP).monospace());
@@ -628,13 +1047,16 @@ impl App {
                             ui.label(RichText::new(fmt_bytes(a.today_up)).monospace());
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(fmt_bytes(a.session_down + a.session_up)).monospace());
+                            ui.label(
+                                RichText::new(fmt_bytes(a.session_down + a.session_up)).monospace(),
+                            );
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(a.conns.to_string()).monospace());
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(&a.path).color(C_DIM).small()).on_hover_text(&a.path);
+                            ui.label(RichText::new(&a.path).color(C_DIM).small())
+                                .on_hover_text(&a.path);
                         });
                         if row.response().clicked() {
                             clicked = Some(a.key.clone());
@@ -642,9 +1064,26 @@ impl App {
                     });
                 });
         });
-        if let Some(k) = clicked {
-            self.selected_app = if selected.as_deref() == Some(k.as_str()) { None } else { Some(k) };
+        for k in toggled {
+            if !self.checked.remove(&k) {
+                self.checked.insert(k);
+            }
         }
+        if let Some((path, name)) = open_limit {
+            let cur = self.rules.limit_for(&path);
+            self.limit_dialog = Some(LimitDialog {
+                targets: vec![(path, name)],
+                input: LimitInput::from_bytes(cur),
+            });
+        }
+        if let Some(k) = clicked {
+            self.selected_app = if selected.as_deref() == Some(k.as_str()) {
+                None
+            } else {
+                Some(k)
+            };
+        }
+        self.limit_dialog_window(ui, actions);
 
         if let Some(key) = self.selected_app.clone() {
             if let Some(a) = s.apps.get(&key) {
@@ -652,44 +1091,122 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&a.name).strong().size(16.0));
                     ui.label(RichText::new(&a.path).color(C_DIM));
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("close").clicked() {
                         self.selected_app = None;
                     }
                 });
                 let pids = if a.pids.is_empty() {
                     "not running".to_string()
                 } else {
-                    a.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                    a.pids
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 ui.label(format!(
                     "PIDs: {pids}   ·   last seen {}",
                     fmt_ago(a.last_seen.elapsed().as_secs())
                 ));
-                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                    let mut any = false;
-                    for c in s.conns.iter().filter(|c| c.app_key == key) {
-                        any = true;
-                        let remote = match c.remote {
-                            Some(r) => format!("{}:{}", host_label(s, &r.ip()), r.port()),
-                            None => "listening".to_string(),
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{:<4} {:<22} → {:<45} {}",
-                                c.proto.label(),
-                                c.local,
-                                remote,
-                                c.state
-                            ))
-                            .monospace()
-                            .small(),
-                        );
-                    }
-                    if !any {
-                        ui.label(RichText::new("No open sockets.").color(C_DIM));
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        let mut any = false;
+                        for c in s.conns.iter().filter(|c| c.app_key == key) {
+                            any = true;
+                            let remote = match c.remote {
+                                Some(r) => format!("{}:{}", host_label(s, &r.ip()), r.port()),
+                                None => "listening".to_string(),
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:<4} {:<22} → {:<45} {}",
+                                    c.proto.label(),
+                                    c.local,
+                                    remote,
+                                    c.state
+                                ))
+                                .monospace()
+                                .small(),
+                            );
+                        }
+                        if !any {
+                            ui.label(RichText::new("No open sockets.").color(C_DIM));
+                        }
+                    });
+            }
+        }
+    }
+
+    /// Pop-up for setting or removing an upload limit on one or more programs.
+    fn limit_dialog_window(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(dlg) = self.limit_dialog.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        let title = if dlg.targets.len() == 1 {
+            format!("Upload limit: {}", dlg.targets[0].1)
+        } else {
+            format!("Upload limit for {} programs", dlg.targets.len())
+        };
+        let existing: Vec<String> = dlg
+            .targets
+            .iter()
+            .filter(|(p, _)| self.rules.limit_for(p).is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label("Maximum upload (send) speed for this program:");
+                ui.horizontal(|ui| {
+                    dlg.input.show(ui, "limit_unit");
+                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.input.to_bytes()))).color(C_DIM).monospace());
+                });
+                ui.horizontal(|ui| {
+                    for (label, v, u) in [
+                        ("100 KB/s", 100.0, Unit::KBs),
+                        ("500 KB/s", 500.0, Unit::KBs),
+                        ("1 MB/s", 1.0, Unit::MBs),
+                        ("5 MB/s", 5.0, Unit::MBs),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            dlg.input = LimitInput { value: v, unit: u };
+                        }
                     }
                 });
-            }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Applied with Windows policy-based QoS. Only outgoing data can be capped without a kernel driver; download speed is not affected.",
+                    )
+                    .color(C_DIM)
+                    .small(),
+                );
+                if dlg.targets.len() > 1 {
+                    ui.label(RichText::new("Each program gets its own cap of this size.").color(C_DIM).small());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Apply limit").fill(C_WARN.gamma_multiply(0.4))).clicked() {
+                        actions.push(Action::SetLimit(dlg.targets.clone(), dlg.input.to_bytes()));
+                        close = true;
+                    }
+                    if !existing.is_empty() && ui.button("Remove limit").clicked() {
+                        for p in &existing {
+                            actions.push(Action::ClearLimit(p.clone()));
+                        }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.limit_dialog = None;
         }
     }
 
@@ -705,8 +1222,11 @@ impl App {
         });
         ui.add_space(4.0);
         let q = self.search.to_lowercase();
-        let name_of: HashMap<&str, &str> =
-            s.apps.values().map(|a| (a.key.as_str(), a.name.as_str())).collect();
+        let name_of: HashMap<&str, &str> = s
+            .apps
+            .values()
+            .map(|a| (a.key.as_str(), a.name.as_str()))
+            .collect();
         let mut rows: Vec<_> = s
             .conns
             .iter()
@@ -715,7 +1235,11 @@ impl App {
                 let (remote, host) = match c.remote {
                     Some(r) => {
                         let h = host_label(s, &r.ip());
-                        let h = if h == r.ip().to_string() { String::new() } else { h };
+                        let h = if h == r.ip().to_string() {
+                            String::new()
+                        } else {
+                            h
+                        };
                         (r.to_string(), h)
                     }
                     None => ("—".to_string(), String::new()),
@@ -750,7 +1274,10 @@ impl App {
             .column(Column::initial(260.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(&mut h, &["App", "PID", "Proto", "Local", "Remote", "Host", "State"]);
+                header(
+                    &mut h,
+                    &["App", "PID", "Proto", "Local", "Remote", "Host", "State"],
+                );
             })
             .body(|body| {
                 body.rows(20.0, rows.len(), |mut row| {
@@ -793,10 +1320,16 @@ impl App {
                     .desired_width(220.0)
                     .hint_text("host, address or app"),
             );
-            ui.label(RichText::new(format!("{} destinations this session", s.remotes.len())).color(C_DIM));
+            ui.label(
+                RichText::new(format!("{} destinations this session", s.remotes.len()))
+                    .color(C_DIM),
+            );
         });
         if s.etw_status != EtwStatus::Running {
-            ui.colored_label(C_WARN, "Destination byte counts need traffic capture (administrator).");
+            ui.colored_label(
+                C_WARN,
+                "Destination byte counts need traffic capture (administrator).",
+            );
         }
         ui.add_space(4.0);
         let q = self.search.to_lowercase();
@@ -824,7 +1357,10 @@ impl App {
             .column(Column::initial(80.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(&mut h, &["Host", "Address", "Received", "Sent", "Last seen", "Apps"]);
+                header(
+                    &mut h,
+                    &["Host", "Address", "Received", "Sent", "Last seen", "Apps"],
+                );
             })
             .body(|body| {
                 body.rows(20.0, rows.len(), |mut row| {
@@ -846,7 +1382,9 @@ impl App {
                         ui.label(RichText::new(fmt_bytes(r.up)).color(C_UP).monospace());
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(fmt_ago(r.last_seen.elapsed().as_secs())).color(C_DIM));
+                        ui.label(
+                            RichText::new(fmt_ago(r.last_seen.elapsed().as_secs())).color(C_DIM),
+                        );
                     });
                     row.col(|ui| {
                         ui.label(r.apps.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -857,17 +1395,24 @@ impl App {
 
     fn rules_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
         if self.fw.is_none() {
-            ui.colored_label(C_BAD, format!("Firewall engine unavailable: {}", self.fw_error));
-            ui.label("Rules below are what was saved last time; they cannot be changed until HyNetFlex runs as administrator.");
+            ui.colored_label(
+                C_BAD,
+                format!("Firewall engine unavailable: {}", self.fw_error),
+            );
+            ui.label("Rules below are what was saved last time; they cannot be changed until Reeper runs as administrator.");
             ui.add_space(6.0);
         }
 
         ui.horizontal(|ui| {
-            if ui.button("➕ Block a program…").clicked() {
+            if ui.button("Block a program…").clicked() {
                 actions.push(Action::PickAndBlock);
             }
             ui.separator();
-            let label = if s.lockdown { "🔓 Disable lockdown" } else { "🔒 Lockdown (block all outbound)" };
+            let label = if s.lockdown {
+                "Disable lockdown"
+            } else {
+                "Lockdown (block all outbound)"
+            };
             let fill = if s.lockdown {
                 C_BAD.gamma_multiply(0.6)
             } else {
@@ -881,7 +1426,7 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button("Remove all HyNetFlex rules").clicked() {
+            if ui.button("Remove all Reeper rules").clicked() {
                 self.confirm_remove_all = true;
             }
         });
@@ -909,7 +1454,7 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This deletes every block rule and the lockdown rule that HyNetFlex installed in Windows.");
+                    ui.label("This deletes every block rule, the lockdown rule and every upload speed limit that Reeper installed in Windows.");
                     ui.horizontal(|ui| {
                         if ui.button("Remove everything").clicked() {
                             actions.push(Action::RemoveAll);
@@ -923,22 +1468,24 @@ impl App {
         }
 
         ui.add_space(8.0);
-        ui.label(RichText::new(format!("Blocked programs ({})", self.rules.blocked.len())).strong());
-        ui.label(
-            RichText::new("Blocked programs cannot open any inbound or outbound connection. Rules live in the Windows Filtering Platform and survive reboots.")
-                .color(C_DIM)
-                .small(),
-        );
-        ui.add_space(4.0);
-        if self.rules.blocked.is_empty() {
-            ui.label(
-                RichText::new("Nothing is blocked. Use the Allowed / Blocked buttons on the Apps tab, or “Block a program…”.")
-                    .color(C_DIM),
-            );
-        }
-        let rules = self.rules.blocked.clone();
+        let blocked = self.rules.blocked.clone();
+        let limits = self.rules.limits.clone();
+        let global = self.rules.global_up_limit;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for r in &rules {
+            ui.label(RichText::new(format!("Blocked programs ({})", blocked.len())).strong());
+            ui.label(
+                RichText::new("Blocked programs cannot open any inbound or outbound connection. Rules live in the Windows Filtering Platform and survive reboots.")
+                    .color(C_DIM)
+                    .small(),
+            );
+            ui.add_space(4.0);
+            if blocked.is_empty() {
+                ui.label(
+                    RichText::new("Nothing is blocked. Tick programs on the Apps tab and press “Block selected”, or use “Block a program…”.")
+                        .color(C_DIM),
+                );
+            }
+            for r in &blocked {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_width(ui.available_width());
@@ -957,7 +1504,72 @@ impl App {
                     });
                 });
             }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.label(RichText::new(format!("Upload speed limits ({})", limits.len())).strong());
+            ui.label(
+                RichText::new("Caps how fast a program may send data, using Windows policy-based QoS. Download speed cannot be limited without a kernel driver. Limits persist until removed here.")
+                    .color(C_DIM)
+                    .small(),
+            );
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new("Whole PC:").strong());
+                    match global {
+                        Some(b) => {
+                            ui.label(RichText::new(fmt_limit(b)).color(C_WARN).monospace());
+                            if ui.button("Remove").clicked() {
+                                actions.push(Action::SetGlobalLimit(None));
+                            }
+                            ui.label(RichText::new("change to").color(C_DIM));
+                        }
+                        None => {
+                            ui.label(RichText::new("no limit").color(C_DIM));
+                        }
+                    }
+                    self.global_limit_input.show(ui, "global_unit");
+                    if ui.button("Apply").clicked() {
+                        actions.push(Action::SetGlobalLimit(Some(self.global_limit_input.to_bytes())));
+                    }
+                    ui.label(
+                        RichText::new("Applies to traffic without its own per-program limit.")
+                            .color(C_DIM)
+                            .small(),
+                    );
+                });
+            });
+            if limits.is_empty() {
+                ui.label(
+                    RichText::new("No per-program limits. Tick programs on the Apps tab and press “Limit upload speed…”, or use the “set…” button in the Up limit column.")
+                        .color(C_DIM),
+                );
+            }
+            for l in &limits {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        if ui.button("Remove").clicked() {
+                            actions.push(Action::ClearLimit(l.path.clone()));
+                        }
+                        if ui.button("Change…").clicked() {
+                            self.limit_dialog = Some(LimitDialog {
+                                targets: vec![(l.path.clone(), l.name.clone())],
+                                input: LimitInput::from_bytes(Some(l.up_bytes_per_sec)),
+                            });
+                        }
+                        ui.label(RichText::new(fmt_limit(l.up_bytes_per_sec)).color(C_WARN).monospace());
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&l.name).strong());
+                            ui.label(RichText::new(&l.path).color(C_DIM).small());
+                        });
+                    });
+                });
+            }
         });
+        self.limit_dialog_window(ui, actions);
     }
 
     fn usage_tab(&mut self, ui: &mut Ui, s: &State) {
@@ -976,8 +1588,16 @@ impl App {
                 });
             let (d, u) = s.usage.day_totals(&self.usage_day);
             ui.separator();
-            ui.label(RichText::new(format!("↓ {}", fmt_bytes(d))).color(C_DOWN).monospace());
-            ui.label(RichText::new(format!("↑ {}", fmt_bytes(u))).color(C_UP).monospace());
+            ui.label(
+                RichText::new(format!("↓ {}", fmt_bytes(d)))
+                    .color(C_DOWN)
+                    .monospace(),
+            );
+            ui.label(
+                RichText::new(format!("↑ {}", fmt_bytes(u)))
+                    .color(C_UP)
+                    .monospace(),
+            );
             ui.label(RichText::new(format!("total {}", fmt_bytes(d + u))).strong());
             ui.separator();
             let (ad, au) = s
@@ -1019,7 +1639,10 @@ impl App {
             .column(Column::initial(160.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(&mut h, &["App", "Received", "Sent", "Total", "Share", "Path"]);
+                header(
+                    &mut h,
+                    &["App", "Received", "Sent", "Total", "Share", "Path"],
+                );
             })
             .body(|body| {
                 body.rows(22.0, rows.len(), |mut row| {
