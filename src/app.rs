@@ -1,0 +1,1053 @@
+//! egui user interface.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+
+use crate::firewall::Firewall;
+use crate::state::{AppInfo, EtwStatus, Shared, State};
+use crate::store::Rules;
+use crate::util::{fmt_ago, fmt_bytes, fmt_rate};
+
+const C_DOWN: Color32 = Color32::from_rgb(86, 170, 255);
+const C_UP: Color32 = Color32::from_rgb(255, 160, 70);
+const C_OK: Color32 = Color32::from_rgb(90, 200, 120);
+const C_BAD: Color32 = Color32::from_rgb(235, 90, 90);
+const C_WARN: Color32 = Color32::from_rgb(240, 190, 60);
+const C_DIM: Color32 = Color32::from_gray(150);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Apps,
+    Connections,
+    Destinations,
+    Rules,
+    Usage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppSort {
+    Rate,
+    Today,
+    Name,
+}
+
+enum Action {
+    Block(String, String),
+    Unblock(String),
+    Lockdown(bool),
+    RemoveAll,
+    PickAndBlock,
+}
+
+pub struct App {
+    shared: Shared,
+    fw: Option<Firewall>,
+    fw_error: String,
+    rules: Rules,
+    tab: Tab,
+    search: String,
+    selected_app: Option<String>,
+    status: Option<(String, Instant, bool)>,
+    show_inactive: bool,
+    sort: AppSort,
+    usage_day: String,
+    confirm_lockdown: bool,
+    confirm_remove_all: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: Shared, start_tab: Option<String>) -> Self {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+        });
+
+        let mut rules = Rules::load();
+        let mut fw_error = String::new();
+        let fw = match Firewall::open() {
+            Ok(fw) => Some(fw),
+            Err(e) => {
+                fw_error = e;
+                None
+            }
+        };
+
+        let mut app = Self {
+            usage_day: crate::util::today(),
+            shared,
+            fw,
+            fw_error,
+            rules: Rules::default(),
+            tab: match start_tab.as_deref() {
+                Some("apps") => Tab::Apps,
+                Some("connections") => Tab::Connections,
+                Some("destinations") => Tab::Destinations,
+                Some("rules") => Tab::Rules,
+                Some("usage") => Tab::Usage,
+                _ => Tab::Overview,
+            },
+            search: String::new(),
+            selected_app: None,
+            status: None,
+            show_inactive: false,
+            sort: AppSort::Rate,
+            confirm_lockdown: false,
+            confirm_remove_all: false,
+        };
+
+        // Reconcile saved rules with what is really installed in WFP.
+        if let Some(fw) = &app.fw {
+            match fw.list() {
+                Ok(listed) => {
+                    let mut lockdown = false;
+                    for l in &listed {
+                        if l.lockdown {
+                            lockdown = true;
+                        } else if !rules.contains(&l.path) {
+                            let name = crate::util::file_name_of(&l.path);
+                            rules.add(&l.path, &name);
+                        }
+                    }
+                    // Re-apply saved rules that are missing from the engine.
+                    for r in rules.blocked.clone() {
+                        if !listed
+                            .iter()
+                            .any(|l| !l.lockdown && l.path.eq_ignore_ascii_case(&r.path))
+                        {
+                            if let Err(e) = fw.block_app(&r.path) {
+                                log::warn!("could not re-apply block for {}: {e}", r.path);
+                            }
+                        }
+                    }
+                    if rules.lockdown && !lockdown && fw.set_lockdown(true).is_ok() {
+                        lockdown = true;
+                    }
+                    rules.lockdown = lockdown;
+                }
+                Err(e) => log::warn!("filter enumeration failed: {e}"),
+            }
+        }
+        rules.save();
+        {
+            let mut s = app.shared.lock();
+            s.blocked = rules.blocked.iter().map(|r| r.path.to_lowercase()).collect();
+            s.lockdown = rules.lockdown;
+        }
+        app.rules = rules;
+        app
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.status = Some((msg.into(), Instant::now(), is_err));
+    }
+
+    fn fw_unavailable(&mut self) {
+        let e = format!("Firewall unavailable: {}", self.fw_error);
+        self.notify(e, true);
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Block(path, name) => {
+                if path.is_empty() {
+                    self.notify("This process has no executable path and cannot be blocked.", true);
+                    return;
+                }
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                match fw.block_app(&path) {
+                    Ok(()) => {
+                        self.rules.add(&path, &name);
+                        self.rules.save();
+                        self.shared.lock().blocked.insert(path.to_lowercase());
+                        self.notify(format!("Blocked {name}"), false);
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::Unblock(path) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                match fw.unblock_app(&path) {
+                    Ok(()) => {
+                        self.rules.remove(&path);
+                        self.rules.save();
+                        self.shared.lock().blocked.remove(&path.to_lowercase());
+                        let n = crate::util::file_name_of(&path);
+                        self.notify(format!("Unblocked {n}"), false);
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::Lockdown(on) => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                match fw.set_lockdown(on) {
+                    Ok(()) => {
+                        self.rules.lockdown = on;
+                        self.rules.save();
+                        self.shared.lock().lockdown = on;
+                        if on {
+                            self.notify("Lockdown enabled: all new outbound connections are blocked.", true);
+                        } else {
+                            self.notify("Lockdown disabled.", false);
+                        }
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::RemoveAll => {
+                let Some(fw) = &self.fw else {
+                    self.fw_unavailable();
+                    return;
+                };
+                match fw.remove_all() {
+                    Ok(()) => {
+                        self.rules = Rules::default();
+                        self.rules.save();
+                        {
+                            let mut s = self.shared.lock();
+                            s.blocked.clear();
+                            s.lockdown = false;
+                        }
+                        self.notify("All HyNetFlex firewall rules removed.", false);
+                    }
+                    Err(e) => self.notify(e, true),
+                }
+            }
+            Action::PickAndBlock => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Choose a program to block")
+                    .add_filter("Programs", &["exe"])
+                    .pick_file();
+                if let Some(p) = picked {
+                    let path = p.to_string_lossy().into_owned();
+                    let name = crate::util::file_name_of(&path);
+                    self.apply(Action::Block(path, name));
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().request_repaint_after(Duration::from_millis(1000));
+        let mut actions: Vec<Action> = Vec::new();
+
+        let shared = self.shared.clone();
+        {
+            let s = shared.lock();
+
+            egui::Panel::top("top").show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("HyNetFlex").size(20.0).strong());
+                    ui.separator();
+                    for (tab, label) in [
+                        (Tab::Overview, "Overview"),
+                        (Tab::Apps, "Apps"),
+                        (Tab::Connections, "Connections"),
+                        (Tab::Destinations, "Destinations"),
+                        (Tab::Rules, "Rules"),
+                        (Tab::Usage, "Usage"),
+                    ] {
+                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("↑ {}", fmt_rate(s.total_up_rate)))
+                                .color(C_UP)
+                                .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(format!("↓ {}", fmt_rate(s.total_down_rate)))
+                                .color(C_DOWN)
+                                .monospace(),
+                        );
+                        if s.lockdown {
+                            ui.label(RichText::new("LOCKDOWN").color(C_BAD).strong());
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            });
+
+            egui::Panel::bottom("bottom").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if s.is_admin {
+                        ui.label(RichText::new("● Administrator").color(C_OK));
+                    } else {
+                        ui.label(
+                            RichText::new("● Not elevated: blocking and usage need admin").color(C_BAD),
+                        );
+                    }
+                    ui.separator();
+                    match s.etw_status {
+                        EtwStatus::Starting => {
+                            ui.label(RichText::new("Traffic capture: starting…").color(C_WARN));
+                        }
+                        EtwStatus::Running => {
+                            ui.label(
+                                RichText::new(format!("Traffic capture: on ({} events)", s.events_seen))
+                                    .color(C_OK),
+                            );
+                        }
+                        EtwStatus::Failed => {
+                            ui.label(RichText::new("Traffic capture: failed").color(C_BAD))
+                                .on_hover_text(&s.etw_error);
+                        }
+                    }
+                    ui.separator();
+                    if self.fw.is_some() {
+                        ui.label(
+                            RichText::new(format!("Firewall: ready, {} blocked", s.blocked.len())).color(C_OK),
+                        );
+                    } else {
+                        ui.label(RichText::new("Firewall: unavailable").color(C_BAD))
+                            .on_hover_text(&self.fw_error);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some((msg, at, is_err)) = &self.status {
+                            if at.elapsed() < Duration::from_secs(8) {
+                                ui.label(RichText::new(msg).color(if *is_err { C_BAD } else { C_OK }));
+                            }
+                        }
+                    });
+                });
+            });
+
+            egui::CentralPanel::default().show(ui, |ui| match self.tab {
+                Tab::Overview => self.overview(ui, &s, &mut actions),
+                Tab::Apps => self.apps_tab(ui, &s, &mut actions),
+                Tab::Connections => self.connections_tab(ui, &s),
+                Tab::Destinations => self.destinations_tab(ui, &s),
+                Tab::Rules => self.rules_tab(ui, &s, &mut actions),
+                Tab::Usage => self.usage_tab(ui, &s),
+            });
+        }
+
+        for a in actions {
+            self.apply(a);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shared.lock().usage.save();
+        crate::monitor::stop();
+    }
+}
+
+fn stat_tile(ui: &mut Ui, title: &str, value: String, color: Color32, sub: Option<String>) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_min_width(170.0);
+            ui.label(RichText::new(title).color(C_DIM).small());
+            ui.label(RichText::new(value).size(22.0).color(color).strong());
+            if let Some(sub) = sub {
+                ui.label(RichText::new(sub).color(C_DIM).small().monospace());
+            }
+        });
+}
+
+fn block_button(ui: &mut Ui, app: &AppInfo, blocked: bool, actions: &mut Vec<Action>) {
+    if app.path.is_empty() || app.key == "system" {
+        ui.add_enabled(false, egui::Button::new("n/a"))
+            .on_disabled_hover_text("Kernel / unknown process cannot be blocked by path");
+        return;
+    }
+    if blocked {
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Blocked").color(Color32::WHITE))
+                    .fill(C_BAD.gamma_multiply(0.7)),
+            )
+            .on_hover_text("Click to allow again")
+            .clicked()
+        {
+            actions.push(Action::Unblock(app.path.clone()));
+        }
+    } else if ui
+        .add(egui::Button::new("Allowed"))
+        .on_hover_text("Click to block this program")
+        .clicked()
+    {
+        actions.push(Action::Block(app.path.clone(), app.name.clone()));
+    }
+}
+
+fn sparkline(ui: &mut Ui, s: &State) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 110.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_gray(28));
+    let n = s.history.len();
+    if n < 2 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "collecting…",
+            egui::FontId::proportional(14.0),
+            C_DIM,
+        );
+        return;
+    }
+    let peak = s.history.iter().map(|(d, u)| d.max(*u)).fold(0.0f32, f32::max);
+    let max = peak.max(1.0);
+    let w = rect.width();
+    let h = rect.height() - 8.0;
+    let step = w / 119.0;
+    let x0 = rect.right() - step * (n as f32 - 1.0);
+    for (which, color) in [(0usize, C_DOWN), (1usize, C_UP)] {
+        let pts: Vec<egui::Pos2> = s
+            .history
+            .iter()
+            .enumerate()
+            .map(|(i, (d, u))| {
+                let v = if which == 0 { *d } else { *u };
+                egui::pos2(x0 + i as f32 * step, rect.bottom() - 4.0 - (v / max) * h)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, color)));
+    }
+    painter.text(
+        rect.left_top() + egui::vec2(6.0, 4.0),
+        egui::Align2::LEFT_TOP,
+        format!("peak {}  ·  last 2 min", fmt_rate(peak as f64)),
+        egui::FontId::proportional(11.0),
+        C_DIM,
+    );
+}
+
+fn host_label(s: &State, ip: &IpAddr) -> String {
+    match s.host_for(ip) {
+        Some(h) => h.to_string(),
+        None => ip.to_string(),
+    }
+}
+
+fn header(h: &mut egui_extras::TableRow<'_, '_>, titles: &[&str]) {
+    for t in titles {
+        h.col(|ui| {
+            ui.label(RichText::new(*t).strong());
+        });
+    }
+}
+
+impl App {
+    fn sorted_apps<'a>(&self, s: &'a State) -> Vec<&'a AppInfo> {
+        let q = self.search.to_lowercase();
+        let mut v: Vec<&AppInfo> = s
+            .apps
+            .values()
+            .filter(|a| self.show_inactive || a.active() || a.today_down + a.today_up > 0)
+            .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q) || a.key.contains(&q))
+            .collect();
+        match self.sort {
+            AppSort::Rate => v.sort_by(|a, b| {
+                (b.down_rate + b.up_rate)
+                    .partial_cmp(&(a.down_rate + a.up_rate))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| (b.today_down + b.today_up).cmp(&(a.today_down + a.today_up)))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            AppSort::Today => v.sort_by(|a, b| {
+                (b.today_down + b.today_up)
+                    .cmp(&(a.today_down + a.today_up))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            AppSort::Name => v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        }
+        v
+    }
+
+    fn overview(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            stat_tile(ui, "Download now", fmt_rate(s.total_down_rate), C_DOWN, None);
+            stat_tile(ui, "Upload now", fmt_rate(s.total_up_rate), C_UP, None);
+            stat_tile(
+                ui,
+                "Today",
+                fmt_bytes(s.today_down + s.today_up),
+                Color32::WHITE,
+                Some(format!("↓ {}   ↑ {}", fmt_bytes(s.today_down), fmt_bytes(s.today_up))),
+            );
+            let active = s.apps.values().filter(|a| a.active()).count();
+            stat_tile(
+                ui,
+                "This session",
+                fmt_bytes(s.session_down + s.session_up),
+                Color32::WHITE,
+                Some(format!(
+                    "↓ {}   ↑ {}   ·   {active} active apps",
+                    fmt_bytes(s.session_down),
+                    fmt_bytes(s.session_up)
+                )),
+            );
+        });
+        ui.add_space(6.0);
+        sparkline(ui, s);
+        ui.add_space(8.0);
+
+        if s.etw_status == EtwStatus::Failed {
+            ui.colored_label(C_BAD, format!("Per-app traffic capture is off: {}", s.etw_error));
+            ui.label("Connections are still listed. Run HyNetFlex as administrator for data usage and blocking.");
+            ui.add_space(6.0);
+        }
+
+        ui.columns(2, |cols| {
+            cols[0].label(RichText::new("Top apps right now").strong());
+            let mut apps: Vec<&AppInfo> =
+                s.apps.values().filter(|a| a.down_rate + a.up_rate > 0.0).collect();
+            apps.sort_by(|a, b| {
+                (b.down_rate + b.up_rate)
+                    .partial_cmp(&(a.down_rate + a.up_rate))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if apps.is_empty() {
+                cols[0].label(RichText::new("No traffic in the last second.").color(C_DIM));
+            }
+            for a in apps.iter().take(10) {
+                let blocked = s.blocked.contains(&a.key);
+                cols[0].horizontal(|ui| {
+                    block_button(ui, a, blocked, actions);
+                    ui.label(RichText::new(&a.name).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("↑ {}", fmt_rate(a.up_rate))).color(C_UP).monospace());
+                        ui.label(RichText::new(format!("↓ {}", fmt_rate(a.down_rate))).color(C_DOWN).monospace());
+                    });
+                });
+            }
+
+            cols[1].label(RichText::new("Top destinations (session)").strong());
+            let mut rem: Vec<_> = s.remotes.values().collect();
+            rem.sort_by_key(|r| std::cmp::Reverse(r.down + r.up));
+            if rem.is_empty() {
+                cols[1].label(RichText::new("No destinations recorded yet.").color(C_DIM));
+            }
+            for r in rem.iter().take(10) {
+                cols[1].horizontal(|ui| {
+                    let apps_list = r.apps.iter().cloned().collect::<Vec<_>>().join(", ");
+                    ui.label(host_label(s, &r.ip))
+                        .on_hover_text(format!("{}\nused by: {apps_list}", r.ip));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("↑ {}", fmt_bytes(r.up))).color(C_UP).monospace());
+                        ui.label(RichText::new(format!("↓ {}", fmt_bytes(r.down))).color(C_DOWN).monospace());
+                    });
+                });
+            }
+        });
+    }
+
+    fn apps_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(220.0)
+                    .hint_text("name or path"),
+            );
+            ui.checkbox(&mut self.show_inactive, "show idle apps");
+            ui.separator();
+            ui.label("Sort:");
+            ui.selectable_value(&mut self.sort, AppSort::Rate, "Speed");
+            ui.selectable_value(&mut self.sort, AppSort::Today, "Today");
+            ui.selectable_value(&mut self.sort, AppSort::Name, "Name");
+        });
+        ui.add_space(4.0);
+
+        let apps = self.sorted_apps(s);
+        let selected = self.selected_app.clone();
+
+        let detail_h = if selected.is_some() { 190.0 } else { 0.0 };
+        let table_h = (ui.available_height() - detail_h).max(100.0);
+
+        let mut clicked: Option<String> = None;
+        ui.push_id("apps_table", |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .max_scroll_height(table_h)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(220.0).at_least(120.0))
+                .column(Column::initial(80.0))
+                .column(Column::initial(95.0))
+                .column(Column::initial(95.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(90.0))
+                .column(Column::initial(55.0))
+                .column(Column::remainder())
+                .header(22.0, |mut h| {
+                    header(
+                        &mut h,
+                        &["App", "Status", "Down/s", "Up/s", "Recv today", "Sent today", "Session", "Conns", "Path"],
+                    );
+                })
+                .body(|body| {
+                    body.rows(24.0, apps.len(), |mut row| {
+                        let a = apps[row.index()];
+                        let is_sel = selected.as_deref() == Some(a.key.as_str());
+                        row.set_selected(is_sel);
+                        let blocked = s.blocked.contains(&a.key);
+                        row.col(|ui| {
+                            let txt = if a.active() {
+                                RichText::new(&a.name).strong()
+                            } else {
+                                RichText::new(&a.name).color(C_DIM)
+                            };
+                            ui.label(txt);
+                        });
+                        row.col(|ui| block_button(ui, a, blocked, actions));
+                        row.col(|ui| {
+                            ui.label(RichText::new(fmt_rate(a.down_rate)).color(C_DOWN).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(fmt_rate(a.up_rate)).color(C_UP).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(fmt_bytes(a.today_down)).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(fmt_bytes(a.today_up)).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(fmt_bytes(a.session_down + a.session_up)).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(a.conns.to_string()).monospace());
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&a.path).color(C_DIM).small()).on_hover_text(&a.path);
+                        });
+                        if row.response().clicked() {
+                            clicked = Some(a.key.clone());
+                        }
+                    });
+                });
+        });
+        if let Some(k) = clicked {
+            self.selected_app = if selected.as_deref() == Some(k.as_str()) { None } else { Some(k) };
+        }
+
+        if let Some(key) = self.selected_app.clone() {
+            if let Some(a) = s.apps.get(&key) {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&a.name).strong().size(16.0));
+                    ui.label(RichText::new(&a.path).color(C_DIM));
+                    if ui.small_button("✕").clicked() {
+                        self.selected_app = None;
+                    }
+                });
+                let pids = if a.pids.is_empty() {
+                    "not running".to_string()
+                } else {
+                    a.pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                };
+                ui.label(format!(
+                    "PIDs: {pids}   ·   last seen {}",
+                    fmt_ago(a.last_seen.elapsed().as_secs())
+                ));
+                egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                    let mut any = false;
+                    for c in s.conns.iter().filter(|c| c.app_key == key) {
+                        any = true;
+                        let remote = match c.remote {
+                            Some(r) => format!("{}:{}", host_label(s, &r.ip()), r.port()),
+                            None => "listening".to_string(),
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{:<4} {:<22} → {:<45} {}",
+                                c.proto.label(),
+                                c.local,
+                                remote,
+                                c.state
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                    }
+                    if !any {
+                        ui.label(RichText::new("No open sockets.").color(C_DIM));
+                    }
+                });
+            }
+        }
+    }
+
+    fn connections_tab(&mut self, ui: &mut Ui, s: &State) {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(220.0)
+                    .hint_text("app, host or address"),
+            );
+            ui.label(RichText::new(format!("{} sockets", s.conns.len())).color(C_DIM));
+        });
+        ui.add_space(4.0);
+        let q = self.search.to_lowercase();
+        let name_of: HashMap<&str, &str> =
+            s.apps.values().map(|a| (a.key.as_str(), a.name.as_str())).collect();
+        let mut rows: Vec<_> = s
+            .conns
+            .iter()
+            .map(|c| {
+                let app = name_of.get(c.app_key.as_str()).copied().unwrap_or("?");
+                let (remote, host) = match c.remote {
+                    Some(r) => {
+                        let h = host_label(s, &r.ip());
+                        let h = if h == r.ip().to_string() { String::new() } else { h };
+                        (r.to_string(), h)
+                    }
+                    None => ("—".to_string(), String::new()),
+                };
+                (app, c, remote, host)
+            })
+            .filter(|(app, c, remote, host)| {
+                q.is_empty()
+                    || app.to_lowercase().contains(&q)
+                    || remote.contains(&q)
+                    || host.to_lowercase().contains(&q)
+                    || c.local.to_string().contains(&q)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let ea = a.1.remote.is_some();
+            let eb = b.1.remote.is_some();
+            eb.cmp(&ea)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then_with(|| a.1.pid.cmp(&b.1.pid))
+        });
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(180.0))
+            .column(Column::initial(60.0))
+            .column(Column::initial(50.0))
+            .column(Column::initial(190.0))
+            .column(Column::initial(210.0))
+            .column(Column::initial(260.0))
+            .column(Column::remainder())
+            .header(22.0, |mut h| {
+                header(&mut h, &["App", "PID", "Proto", "Local", "Remote", "Host", "State"]);
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let (app, c, remote, host) = &rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(*app);
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(c.pid.to_string()).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(c.proto.label());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(c.local.to_string()).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(remote).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(host);
+                    });
+                    row.col(|ui| {
+                        let color = match c.state {
+                            "ESTABLISHED" => C_OK,
+                            "LISTEN" | "UDP" => C_DIM,
+                            _ => C_WARN,
+                        };
+                        ui.label(RichText::new(c.state).color(color).small());
+                    });
+                });
+            });
+    }
+
+    fn destinations_tab(&mut self, ui: &mut Ui, s: &State) {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(220.0)
+                    .hint_text("host, address or app"),
+            );
+            ui.label(RichText::new(format!("{} destinations this session", s.remotes.len())).color(C_DIM));
+        });
+        if s.etw_status != EtwStatus::Running {
+            ui.colored_label(C_WARN, "Destination byte counts need traffic capture (administrator).");
+        }
+        ui.add_space(4.0);
+        let q = self.search.to_lowercase();
+        let mut rows: Vec<_> = s
+            .remotes
+            .values()
+            .map(|r| (r, host_label(s, &r.ip)))
+            .filter(|(r, host)| {
+                q.is_empty()
+                    || host.to_lowercase().contains(&q)
+                    || r.ip.to_string().contains(&q)
+                    || r.apps.iter().any(|a| a.to_lowercase().contains(&q))
+            })
+            .collect();
+        rows.sort_by_key(|(r, _)| std::cmp::Reverse(r.down + r.up));
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(300.0))
+            .column(Column::initial(150.0))
+            .column(Column::initial(90.0))
+            .column(Column::initial(90.0))
+            .column(Column::initial(80.0))
+            .column(Column::remainder())
+            .header(22.0, |mut h| {
+                header(&mut h, &["Host", "Address", "Received", "Sent", "Last seen", "Apps"]);
+            })
+            .body(|body| {
+                body.rows(20.0, rows.len(), |mut row| {
+                    let (r, host) = &rows[row.index()];
+                    row.col(|ui| {
+                        if *host == r.ip.to_string() {
+                            ui.label(RichText::new("(no name)").color(C_DIM));
+                        } else {
+                            ui.label(host);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(r.ip.to_string()).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_bytes(r.down)).color(C_DOWN).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_bytes(r.up)).color(C_UP).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_ago(r.last_seen.elapsed().as_secs())).color(C_DIM));
+                    });
+                    row.col(|ui| {
+                        ui.label(r.apps.iter().cloned().collect::<Vec<_>>().join(", "));
+                    });
+                });
+            });
+    }
+
+    fn rules_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
+        if self.fw.is_none() {
+            ui.colored_label(C_BAD, format!("Firewall engine unavailable: {}", self.fw_error));
+            ui.label("Rules below are what was saved last time; they cannot be changed until HyNetFlex runs as administrator.");
+            ui.add_space(6.0);
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("➕ Block a program…").clicked() {
+                actions.push(Action::PickAndBlock);
+            }
+            ui.separator();
+            let label = if s.lockdown { "🔓 Disable lockdown" } else { "🔒 Lockdown (block all outbound)" };
+            let fill = if s.lockdown {
+                C_BAD.gamma_multiply(0.6)
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            };
+            if ui.add(egui::Button::new(label).fill(fill)).clicked() {
+                if s.lockdown {
+                    actions.push(Action::Lockdown(false));
+                } else {
+                    self.confirm_lockdown = true;
+                }
+            }
+            ui.separator();
+            if ui.button("Remove all HyNetFlex rules").clicked() {
+                self.confirm_remove_all = true;
+            }
+        });
+
+        if self.confirm_lockdown {
+            egui::Window::new("Enable lockdown?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Every NEW outbound connection from this PC will be blocked, including browsers, updates and DNS.");
+                    ui.label("Existing connections may keep running until they close. The rule persists until you disable it here.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Enable lockdown").clicked() {
+                            actions.push(Action::Lockdown(true));
+                            self.confirm_lockdown = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_lockdown = false;
+                        }
+                    });
+                });
+        }
+        if self.confirm_remove_all {
+            egui::Window::new("Remove all rules?")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("This deletes every block rule and the lockdown rule that HyNetFlex installed in Windows.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove everything").clicked() {
+                            actions.push(Action::RemoveAll);
+                            self.confirm_remove_all = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_remove_all = false;
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("Blocked programs ({})", self.rules.blocked.len())).strong());
+        ui.label(
+            RichText::new("Blocked programs cannot open any inbound or outbound connection. Rules live in the Windows Filtering Platform and survive reboots.")
+                .color(C_DIM)
+                .small(),
+        );
+        ui.add_space(4.0);
+        if self.rules.blocked.is_empty() {
+            ui.label(
+                RichText::new("Nothing is blocked. Use the Allowed / Blocked buttons on the Apps tab, or “Block a program…”.")
+                    .color(C_DIM),
+            );
+        }
+        let rules = self.rules.blocked.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for r in &rules {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        if ui.add(egui::Button::new("Unblock")).clicked() {
+                            actions.push(Action::Unblock(r.path.clone()));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&r.name).strong());
+                            ui.label(RichText::new(&r.path).color(C_DIM).small());
+                        });
+                        if !std::path::Path::new(&r.path).exists() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new("file missing").color(C_WARN).small());
+                            });
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn usage_tab(&mut self, ui: &mut Ui, s: &State) {
+        let days: Vec<String> = s.usage.days.keys().rev().cloned().collect();
+        if !days.contains(&self.usage_day) {
+            self.usage_day = days.first().cloned().unwrap_or_else(crate::util::today);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Day:");
+            egui::ComboBox::from_id_salt("usage_day")
+                .selected_text(&self.usage_day)
+                .show_ui(ui, |ui| {
+                    for d in &days {
+                        ui.selectable_value(&mut self.usage_day, d.clone(), d);
+                    }
+                });
+            let (d, u) = s.usage.day_totals(&self.usage_day);
+            ui.separator();
+            ui.label(RichText::new(format!("↓ {}", fmt_bytes(d))).color(C_DOWN).monospace());
+            ui.label(RichText::new(format!("↑ {}", fmt_bytes(u))).color(C_UP).monospace());
+            ui.label(RichText::new(format!("total {}", fmt_bytes(d + u))).strong());
+            ui.separator();
+            let (ad, au) = s
+                .usage
+                .days
+                .values()
+                .flat_map(|m| m.values())
+                .fold((0u64, 0u64), |a, x| (a.0 + x.down, a.1 + x.up));
+            ui.label(
+                RichText::new(format!(
+                    "all time: ↓ {}  ↑ {}  over {} days",
+                    fmt_bytes(ad),
+                    fmt_bytes(au),
+                    s.usage.days.len()
+                ))
+                .color(C_DIM)
+                .monospace(),
+            );
+        });
+        ui.add_space(6.0);
+
+        let mut rows: Vec<_> = s
+            .usage
+            .days
+            .get(&self.usage_day)
+            .map(|m| m.values().collect())
+            .unwrap_or_default();
+        rows.sort_by_key(|u| std::cmp::Reverse(u.down + u.up));
+        let total = rows.iter().map(|u| u.down + u.up).sum::<u64>().max(1) as f32;
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(220.0))
+            .column(Column::initial(100.0))
+            .column(Column::initial(100.0))
+            .column(Column::initial(100.0))
+            .column(Column::initial(160.0))
+            .column(Column::remainder())
+            .header(22.0, |mut h| {
+                header(&mut h, &["App", "Received", "Sent", "Total", "Share", "Path"]);
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let u = rows[row.index()];
+                    row.col(|ui| {
+                        ui.label(RichText::new(&u.name).strong());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_bytes(u.down)).color(C_DOWN).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_bytes(u.up)).color(C_UP).monospace());
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(fmt_bytes(u.down + u.up)).monospace());
+                    });
+                    row.col(|ui| {
+                        let frac = (u.down + u.up) as f32 / total;
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(140.0)
+                                .text(format!("{:.0}%", frac * 100.0)),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(&u.path).color(C_DIM).small());
+                    });
+                });
+            });
+    }
+}

@@ -1,0 +1,135 @@
+//! On-disk persistence: firewall rules and daily usage.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+fn data_dir() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("HyNetFlex");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn rules_path() -> PathBuf {
+    data_dir().join("rules.json")
+}
+
+pub fn usage_path() -> PathBuf {
+    data_dir().join("usage.json")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Rules {
+    #[serde(default)]
+    pub blocked: Vec<Rule>,
+    #[serde(default)]
+    pub lockdown: bool,
+}
+
+impl Rules {
+    pub fn load() -> Self {
+        std::fs::read_to_string(rules_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(rules_path(), s);
+        }
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        let p = path.to_lowercase();
+        self.blocked.iter().any(|r| r.path.to_lowercase() == p)
+    }
+
+    pub fn add(&mut self, path: &str, name: &str) {
+        if !self.contains(path) {
+            self.blocked.push(Rule {
+                path: path.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    pub fn remove(&mut self, path: &str) {
+        let p = path.to_lowercase();
+        self.blocked.retain(|r| r.path.to_lowercase() != p);
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct AppUsage {
+    pub name: String,
+    pub path: String,
+    pub down: u64,
+    pub up: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct UsageDb {
+    /// day (YYYY-MM-DD) -> app key -> usage
+    #[serde(default)]
+    pub days: BTreeMap<String, BTreeMap<String, AppUsage>>,
+}
+
+impl UsageDb {
+    pub fn load() -> Self {
+        std::fs::read_to_string(usage_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(s) = serde_json::to_string(self) {
+            let _ = std::fs::write(usage_path(), s);
+        }
+    }
+
+    pub fn add(&mut self, day: &str, key: &str, name: &str, path: &str, down: u64, up: u64) -> (u64, u64) {
+        let entry = self
+            .days
+            .entry(day.to_string())
+            .or_default()
+            .entry(key.to_string())
+            .or_insert_with(|| AppUsage {
+                name: name.to_string(),
+                path: path.to_string(),
+                down: 0,
+                up: 0,
+            });
+        entry.down += down;
+        entry.up += up;
+        (entry.down, entry.up)
+    }
+
+    pub fn day_totals(&self, day: &str) -> (u64, u64) {
+        self.days
+            .get(day)
+            .map(|d| d.values().fold((0, 0), |a, u| (a.0 + u.down, a.1 + u.up)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Drop days older than `keep_days`.
+    pub fn prune(&mut self, keep_days: usize) {
+        while self.days.len() > keep_days {
+            let first = self.days.keys().next().cloned();
+            if let Some(k) = first {
+                self.days.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+}
