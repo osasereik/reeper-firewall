@@ -128,3 +128,25 @@ pub fn flush_dns() {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalises_user_input() {
+        assert_eq!(normalise("Example.COM."), Some("example.com".into()));
+        assert_eq!(normalise("https://www.Example.com/path?q=1"), Some("www.example.com".into()));
+        assert_eq!(normalise("*.tracker.net:443"), Some("tracker.net".into()));
+        assert_eq!(normalise("1.2.3.4"), None);
+        assert_eq!(normalise("localhost"), None);
+        assert_eq!(normalise("bad domain.com"), None);
+    }
+
+    #[test]
+    fn subdomain_matching() {
+        assert!(matches("cdn.example.com", "example.com"));
+        assert!(matches("EXAMPLE.com", "example.com"));
+        assert!(!matches("notexample.com", "example.com"));
+    }
+}

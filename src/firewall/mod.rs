@@ -623,3 +623,19 @@ fn pwstr_to_string(p: *mut u16) -> String {
         String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_targets() {
+        assert_eq!(Target::parse("1.2.3.4").unwrap().canonical(), "1.2.3.4");
+        assert_eq!(Target::parse("1.2.3.4/32").unwrap().canonical(), "1.2.3.4");
+        assert_eq!(Target::parse("10.0.0.0/8").unwrap().canonical(), "10.0.0.0/8");
+        assert_eq!(Target::parse("2001:db8::1").unwrap().canonical(), "2001:db8::1");
+        assert_eq!(Target::parse("2001:db8::/32").unwrap().canonical(), "2001:db8::/32");
+        assert!(Target::parse("1.2.3.4/33").is_none());
+        assert!(Target::parse("example.com").is_none());
+    }
+}
