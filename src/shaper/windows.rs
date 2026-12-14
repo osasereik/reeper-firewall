@@ -11,26 +11,11 @@ use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 
+use super::Outcome;
 use crate::store::Limit;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GLOBAL_POLICY: &str = "Reeper-global";
-
-/// Result of a background QoS operation, consumed by the UI thread.
-pub enum Outcome {
-    LimitSet {
-        path: String,
-        name: String,
-        up_bytes_per_sec: u64,
-    },
-    LimitCleared {
-        path: String,
-    },
-    GlobalSet(Option<u64>),
-    Reconciled,
-    AllRemoved,
-    Error(String),
-}
 
 pub struct Shaper {
     tx: Sender<Outcome>,

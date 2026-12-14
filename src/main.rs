@@ -1,12 +1,16 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
-//! Reeper Firewall and Traffic Management: a lightweight Windows firewall and network usage monitor.
+//! Reeper Firewall and Traffic Management: a lightweight firewall and network usage monitor for Windows and Linux.
 
 mod app;
+mod autostart;
 mod domains;
 mod firewall;
+#[cfg(target_os = "linux")]
+mod linux;
 mod monitor;
 mod shaper;
+mod single;
 mod state;
 mod store;
 mod throttle;
@@ -16,26 +20,65 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Environment handed over by the launcher (pkexec strips it).
+    for i in 0..args.len() {
+        if args[i] == "--env" {
+            if let Some((k, v)) = args.get(i + 1).and_then(|kv| kv.split_once('=')) {
+                std::env::set_var(k, v);
+            }
+        }
+    }
+
+    // Linux autostart launcher: keep a root instance alive across crashes.
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--autostart") {
+        if !single::acquire_launcher() {
+            return;
+        }
+        loop {
+            match util::relaunch_elevated_status(&["--minimized"]) {
+                // Clean exit, prompt dismissed, not authorised, or pkexec missing: stop.
+                Some(0) | Some(126) | Some(127) | None => return,
+                _ => std::thread::sleep(std::time::Duration::from_secs(5)),
+            }
+        }
+    }
+
     if args.iter().any(|a| a == "--snapshot") {
         snapshot();
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Reeper Firewall and Traffic Management\n  (no args)      launch the GUI (asks for administrator rights)\n  --no-elevate   launch without asking for administrator rights (view only)\n  --tab <name>   start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot     print the current connection table and exit"
+            "Reeper Firewall and Traffic Management\n  (no args)      launch the GUI (asks for {0} rights)\n  --no-elevate   launch without asking for {0} rights (view only)\n  --minimized    start with the window minimized (used by autostart)\n  --tab <name>   start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot     print the current connection table and exit",
+            util::text::ADMIN_LC
         );
         return;
     }
 
-    // Blocking (WFP) and per-app traffic accounting (ETW) both need administrator
-    // rights, so offer the UAC prompt once. If it is declined, keep going in a
-    // view-only mode rather than refusing to start.
-    if !util::is_admin()
-        && !args.iter().any(|a| a == "--no-elevate")
-        && util::relaunch_elevated(&[])
-    {
+    // Blocking and per-app traffic accounting both need administrator / root
+    // rights, so offer the elevation prompt once. If it is declined, keep going
+    // in a view-only mode rather than refusing to start.
+    // Already running? Ask that instance to show itself instead of starting twice.
+    if !single::acquire() {
+        single::request_raise();
         return;
     }
+    if !util::is_admin() && !args.iter().any(|a| a == "--no-elevate") {
+        // The elevated child needs the lock; hand it over by releasing ours.
+        single::release();
+        if util::relaunch_elevated(&[]) {
+            return;
+        }
+        if !single::acquire() {
+            single::request_raise();
+            return;
+        }
+    }
+    let minimized = args
+        .iter()
+        .any(|a| a == "--minimized" || a == "--autostart");
 
     let start_tab = args
         .iter()
@@ -58,7 +101,11 @@ fn main() {
     let result = eframe::run_native(
         "Reeper Firewall and Traffic Management",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, shared, throttle, start_tab)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::App::new(
+                cc, shared, throttle, start_tab, minimized,
+            )))
+        }),
     );
     monitor::stop();
     if let Err(e) = result {

@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ferrisetw::parser::Parser;
@@ -15,7 +16,7 @@ use ferrisetw::{EventRecord, SchemaLocator};
 use parking_lot::Mutex;
 
 use super::procs::ProcCache;
-use crate::state::ProcIdent;
+use super::NetEvent;
 
 pub const TRACE_NAME: &str = "Reeper-Network";
 const KERNEL_NETWORK: &str = "7DD42A49-5329-4832-8DFD-43D979153A88";
@@ -26,21 +27,19 @@ const EV_SEND: [u16; 4] = [10, 26, 42, 58];
 const EV_RECV: [u16; 4] = [11, 27, 43, 59];
 const EV_DNS_RESULT: u16 = 3008;
 
-pub enum NetEvent {
-    Traffic {
-        proc: Arc<ProcIdent>,
-        bytes: u64,
-        outbound: bool,
-        daddr: IpAddr,
-        saddr: IpAddr,
-    },
-    Dns {
-        ip: IpAddr,
-        name: String,
-    },
+static TRACE: OnceLock<Mutex<Option<UserTrace>>> = OnceLock::new();
+
+/// Stop the ETW session so no orphan session is left running.
+pub fn stop() {
+    if let Some(m) = TRACE.get() {
+        if let Some(t) = m.lock().take() {
+            let _ = t.stop();
+        }
+    }
+    let _ = stop_trace_by_name(TRACE_NAME);
 }
 
-pub fn start(tx: Sender<NetEvent>) -> Result<UserTrace, String> {
+pub fn start(tx: Sender<NetEvent>) -> Result<(), String> {
     // A previous crashed run may have left the session behind.
     let _ = stop_trace_by_name(TRACE_NAME);
 
@@ -125,10 +124,12 @@ pub fn start(tx: Sender<NetEvent>) -> Result<UserTrace, String> {
         })
         .build();
 
-    UserTrace::new()
+    let trace = UserTrace::new()
         .named(TRACE_NAME.to_string())
         .enable(net)
         .enable(dns)
         .start_and_process()
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e:?}"))?;
+    let _ = TRACE.set(Mutex::new(Some(trace)));
+    Ok(())
 }

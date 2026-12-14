@@ -1,12 +1,13 @@
 //! Domain blocking helpers: name lookup, hosts-file entries, DNS cache flush.
 
 use std::net::IpAddr;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
 
 const TAG: &str = "# Reeper";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const EOL: &str = "\r\n";
+#[cfg(not(windows))]
+const EOL: &str = "\n";
 
 /// Normalise what the user typed: lower-case, no scheme, path, port or trailing dot.
 pub fn normalise(input: &str) -> Option<String> {
@@ -56,6 +57,7 @@ pub fn resolve(domain: &str) -> Vec<IpAddr> {
     v
 }
 
+#[cfg(windows)]
 fn hosts_path() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(root)
@@ -63,6 +65,11 @@ fn hosts_path() -> PathBuf {
         .join("drivers")
         .join("etc")
         .join("hosts")
+}
+
+#[cfg(not(windows))]
+fn hosts_path() -> PathBuf {
+    PathBuf::from("/etc/hosts")
 }
 
 fn names_for(domain: &str) -> Vec<String> {
@@ -79,14 +86,14 @@ pub fn hosts_add(domain: &str) -> Result<(), String> {
     let mut text =
         std::fs::read_to_string(&path).map_err(|e| format!("cannot read hosts file: {e}"))?;
     if !text.ends_with('\n') && !text.is_empty() {
-        text.push_str("\r\n");
+        text.push_str(EOL);
     }
     let mut changed = false;
     for n in names_for(domain) {
         let line = format!("0.0.0.0 {n} {TAG}");
         if !text.lines().any(|l| l.trim() == line) {
             text.push_str(&line);
-            text.push_str("\r\n");
+            text.push_str(EOL);
             changed = true;
         }
     }
@@ -114,8 +121,8 @@ pub fn hosts_remove(domain: &str) -> Result<(), String> {
         })
         .collect();
     if keep.len() != text.lines().count() {
-        let mut out = keep.join("\r\n");
-        out.push_str("\r\n");
+        let mut out = keep.join(EOL);
+        out.push_str(EOL);
         std::fs::write(&path, out).map_err(|e| format!("cannot write hosts file: {e}"))?;
         flush_dns();
     }
@@ -123,9 +130,13 @@ pub fn hosts_remove(domain: &str) -> Result<(), String> {
 }
 
 pub fn flush_dns() {
-    let _ = Command::new("ipconfig")
+    #[cfg(windows)]
+    let _ = crate::util::hidden_command("ipconfig")
         .arg("/flushdns")
-        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    #[cfg(not(windows))]
+    let _ = crate::util::hidden_command("resolvectl")
+        .arg("flush-caches")
         .output();
 }
 
@@ -136,7 +147,10 @@ mod tests {
     #[test]
     fn normalises_user_input() {
         assert_eq!(normalise("Example.COM."), Some("example.com".into()));
-        assert_eq!(normalise("https://www.Example.com/path?q=1"), Some("www.example.com".into()));
+        assert_eq!(
+            normalise("https://www.Example.com/path?q=1"),
+            Some("www.example.com".into())
+        );
         assert_eq!(normalise("*.tracker.net:443"), Some("tracker.net".into()));
         assert_eq!(normalise("1.2.3.4"), None);
         assert_eq!(normalise("localhost"), None);

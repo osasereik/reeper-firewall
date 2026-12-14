@@ -31,14 +31,46 @@ enum Tab {
     Usage,
 }
 
+/// Which column a table is sorted by, and in which direction. Clicking a
+/// header sorts by it; clicking again flips the direction.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AppSort {
-    Rate,
-    Today,
-    Name,
+struct SortState {
+    col: usize,
+    desc: bool,
+}
+
+impl SortState {
+    const fn new(col: usize, desc: bool) -> Self {
+        Self { col, desc }
+    }
+
+    /// Numeric columns start descending (biggest first), text ascending.
+    fn click(&mut self, col: usize, numeric: bool) {
+        if self.col == col {
+            self.desc = !self.desc;
+        } else {
+            self.col = col;
+            self.desc = numeric;
+        }
+    }
+
+    fn apply(&self, ord: std::cmp::Ordering) -> std::cmp::Ordering {
+        if self.desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    }
+}
+
+fn fcmp(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
 }
 
 enum Action {
+    SetAutostart(bool),
+    SetKeepRunning(bool),
+    Quit,
     Block(String, String),
     Unblock(String),
     /// Block several programs at once: (path, name) pairs.
@@ -175,10 +207,18 @@ pub struct App {
     block_input: String,
     status: Option<(String, Instant, bool)>,
     show_inactive: bool,
-    sort: AppSort,
+    apps_sort: SortState,
+    conns_sort: SortState,
+    dests_sort: SortState,
+    usage_sort: SortState,
     usage_day: String,
     confirm_lockdown: bool,
     confirm_remove_all: bool,
+    /// Set by "Quit": the next close request really closes.
+    quitting: bool,
+    /// Minimize on the first frame (autostart launches).
+    start_minimized: bool,
+    last_raise_check: Instant,
 }
 
 /// Human-readable cap, e.g. "500 KB/s".
@@ -204,6 +244,7 @@ impl App {
         shared: Shared,
         throttle: Throttle,
         start_tab: Option<String>,
+        start_minimized: bool,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.all_styles_mut(|style| {
@@ -212,6 +253,14 @@ impl App {
         });
 
         let mut rules = Rules::load();
+        // Keep the startup registration pointing at this executable.
+        if rules.autostart && crate::util::is_admin() {
+            std::thread::spawn(|| {
+                if let Err(e) = crate::autostart::enable() {
+                    log::warn!("autostart refresh failed: {e}");
+                }
+            });
+        }
         let mut fw_error = String::new();
         let fw = match Firewall::open() {
             Ok(fw) => Some(fw),
@@ -246,9 +295,15 @@ impl App {
             selected_app: None,
             status: None,
             show_inactive: false,
-            sort: AppSort::Rate,
+            apps_sort: SortState::new(4, true),
+            conns_sort: SortState::new(0, false),
+            dests_sort: SortState::new(3, true),
+            usage_sort: SortState::new(3, true),
             confirm_lockdown: false,
             confirm_remove_all: false,
+            quitting: false,
+            start_minimized,
+            last_raise_check: Instant::now(),
         };
 
         // Reconcile saved rules with what is really installed in WFP.
@@ -331,7 +386,7 @@ impl App {
             s.blocked = rules
                 .blocked
                 .iter()
-                .map(|r| r.path.to_lowercase())
+                .map(|r| crate::util::app_key(&r.path))
                 .collect();
             s.lockdown = rules.lockdown;
             s.blocked_ips = rules
@@ -456,7 +511,10 @@ impl App {
             .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
         fw.block_app(path)?;
         self.rules.add(path, name);
-        self.shared.lock().blocked.insert(path.to_lowercase());
+        self.shared
+            .lock()
+            .blocked
+            .insert(crate::util::app_key(path));
         Ok(())
     }
 
@@ -467,7 +525,10 @@ impl App {
             .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
         fw.unblock_app(path)?;
         self.rules.remove(path);
-        self.shared.lock().blocked.remove(&path.to_lowercase());
+        self.shared
+            .lock()
+            .blocked
+            .remove(&crate::util::app_key(path));
         Ok(())
     }
 
@@ -781,6 +842,38 @@ impl App {
                     Err(e) => self.notify(e, true),
                 }
             }
+            Action::SetAutostart(on) => {
+                let r = if on {
+                    crate::autostart::enable()
+                } else {
+                    crate::autostart::disable()
+                };
+                match r {
+                    Ok(()) => {
+                        self.rules.autostart = on;
+                        if on && !self.rules.keep_running {
+                            self.rules.keep_running = true;
+                        }
+                        self.rules.save();
+                        self.notify(
+                            if on {
+                                "Reeper will start at sign-in."
+                            } else {
+                                "Reeper will no longer start at sign-in."
+                            },
+                            false,
+                        );
+                    }
+                    Err(e) => self.notify(format!("Startup setting failed: {e}"), true),
+                }
+            }
+            Action::SetKeepRunning(on) => {
+                self.rules.keep_running = on;
+                self.rules.save();
+            }
+            Action::Quit => {
+                self.quitting = true;
+            }
             Action::PickAndBlock => {
                 let picked = rfd::FileDialog::new()
                     .set_title("Choose a program to block")
@@ -857,12 +950,9 @@ impl eframe::App for App {
             egui::Panel::bottom("bottom").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if s.is_admin {
-                        ui.label(RichText::new("● Administrator").color(C_OK));
+                        ui.label(RichText::new(crate::util::text::ADMIN).color(C_OK));
                     } else {
-                        ui.label(
-                            RichText::new("● Not elevated: blocking and usage need admin")
-                                .color(C_BAD),
-                        );
+                        ui.label(RichText::new(crate::util::text::NOT_ELEVATED).color(C_BAD));
                     }
                     ui.separator();
                     match s.etw_status {
@@ -927,6 +1017,23 @@ impl eframe::App for App {
 
         for a in actions {
             self.apply(a);
+        }
+
+        // Window management: raise on a second launch, minimize instead of
+        // closing while "keep running" is on, close for real after Quit.
+        let ctx = ui.ctx();
+        if std::mem::take(&mut self.start_minimized) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if crate::single::take_raise_request(&mut self.last_raise_check) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.rules.keep_running && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
     }
 
@@ -1031,10 +1138,43 @@ fn host_label(s: &State, ip: &IpAddr) -> String {
     }
 }
 
-fn header(h: &mut egui_extras::TableRow<'_, '_>, titles: &[&str]) {
-    for t in titles {
+/// Clickable column headers. `titles` are (label, numeric) pairs; `offset` is
+/// the index of the first of them in the table (for leading unsortable columns).
+fn sort_header(
+    h: &mut egui_extras::TableRow<'_, '_>,
+    titles: &[(&str, bool)],
+    offset: usize,
+    sort: &mut SortState,
+) {
+    for (i, (t, numeric)) in titles.iter().enumerate() {
+        let col = offset + i;
         h.col(|ui| {
-            ui.label(RichText::new(*t).strong());
+            let active = sort.col == col;
+            let mut clicked = false;
+            let r = ui
+                .add(
+                    egui::Label::new(RichText::new(*t).strong())
+                        .sense(egui::Sense::click())
+                        .selectable(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to sort by this column");
+            clicked |= r.clicked();
+            if active {
+                // The arrow glyphs exist in the monospace face only.
+                let arrow = if sort.desc { "↓" } else { "↑" };
+                let r = ui
+                    .add(
+                        egui::Label::new(RichText::new(arrow).monospace().strong())
+                            .sense(egui::Sense::click())
+                            .selectable(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                clicked |= r.clicked();
+            }
+            if clicked {
+                sort.click(col, *numeric);
+            }
         });
     }
 }
@@ -1048,21 +1188,29 @@ impl App {
             .filter(|a| self.show_inactive || a.active() || a.today_down + a.today_up > 0)
             .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q) || a.key.contains(&q))
             .collect();
-        match self.sort {
-            AppSort::Rate => v.sort_by(|a, b| {
-                (b.down_rate + b.up_rate)
-                    .partial_cmp(&(a.down_rate + a.up_rate))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| (b.today_down + b.today_up).cmp(&(a.today_down + a.today_up)))
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            AppSort::Today => v.sort_by(|a, b| {
-                (b.today_down + b.today_up)
-                    .cmp(&(a.today_down + a.today_up))
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
-            AppSort::Name => v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-        }
+        let sort = self.apps_sort;
+        let rules = &self.rules;
+        let limit_of = |a: &AppInfo| rules.limit_for(&a.path).map(|(u, d)| u + d).unwrap_or(0);
+        // Columns: 0 tick, 1 App, 2 Status, 3 Speed limit, 4 Down/s, 5 Up/s,
+        // 6 Recv today, 7 Sent today, 8 Session, 9 Conns, 10 Path.
+        v.sort_by(|a, b| {
+            let ord = match sort.col {
+                1 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                2 => s.blocked.contains(&a.key).cmp(&s.blocked.contains(&b.key)),
+                3 => limit_of(a).cmp(&limit_of(b)),
+                4 => fcmp(a.down_rate, b.down_rate),
+                5 => fcmp(a.up_rate, b.up_rate),
+                6 => a.today_down.cmp(&b.today_down),
+                7 => a.today_up.cmp(&b.today_up),
+                8 => (a.session_down + a.session_up).cmp(&(b.session_down + b.session_up)),
+                9 => a.conns.cmp(&b.conns),
+                _ => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
+            };
+            sort.apply(ord)
+                .then_with(|| fcmp(b.down_rate + b.up_rate, a.down_rate + a.up_rate))
+                .then_with(|| (b.today_down + b.today_up).cmp(&(a.today_down + a.today_up)))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         v
     }
 
@@ -1109,7 +1257,10 @@ impl App {
                 C_BAD,
                 format!("Per-app traffic capture is off: {}", s.etw_error),
             );
-            ui.label("Connections are still listed. Run Reeper as administrator for data usage and blocking.");
+            ui.label(format!(
+                "Connections are still listed. Run Reeper as {} for data usage and blocking.",
+                crate::util::text::ADMIN_LC
+            ));
             ui.add_space(6.0);
         }
 
@@ -1196,10 +1347,11 @@ impl App {
             );
             ui.checkbox(&mut self.show_inactive, "show idle apps");
             ui.separator();
-            ui.label("Sort:");
-            ui.selectable_value(&mut self.sort, AppSort::Rate, "Speed");
-            ui.selectable_value(&mut self.sort, AppSort::Today, "Today");
-            ui.selectable_value(&mut self.sort, AppSort::Name, "Name");
+            ui.label(
+                RichText::new("Click a column header to sort.")
+                    .color(C_DIM)
+                    .small(),
+            );
         });
 
         // Bulk actions for ticked rows.
@@ -1248,6 +1400,7 @@ impl App {
         let mut open_limit: Option<(String, String)> = None;
         let checked = &self.checked;
         let rules = &self.rules;
+        let sort = &mut self.apps_sort;
         ui.push_id("apps_table", |ui| {
             TableBuilder::new(ui)
                 .striped(true)
@@ -1290,20 +1443,22 @@ impl App {
                             }
                         }
                     });
-                    header(
+                    sort_header(
                         &mut h,
                         &[
-                            "App",
-                            "Status",
-                            "Speed limit",
-                            "Down/s",
-                            "Up/s",
-                            "Recv today",
-                            "Sent today",
-                            "Session",
-                            "Conns",
-                            "Path",
+                            ("App", false),
+                            ("Status", false),
+                            ("Speed limit", true),
+                            ("Down/s", true),
+                            ("Up/s", true),
+                            ("Recv today", true),
+                            ("Sent today", true),
+                            ("Session", true),
+                            ("Conns", true),
+                            ("Path", false),
                         ],
+                        1,
+                        sort,
                     );
                 })
                 .body(|body| {
@@ -1487,52 +1642,76 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                egui::Grid::new("limit_grid").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
-                    ui.checkbox(&mut dlg.up_on, RichText::new("Upload").color(C_UP).strong());
-                    ui.add_enabled_ui(dlg.up_on, |ui| {
-                        ui.horizontal(|ui| dlg.up.show(ui, "limit_up_unit"));
-                    });
-                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.up.to_bytes()))).color(C_DIM).monospace());
-                    ui.horizontal(|ui| {
-                        for (label, v, u) in [("100 KB/s", 100.0, Unit::KBs), ("1 MB/s", 1.0, Unit::MBs), ("5 MB/s", 5.0, Unit::MBs)] {
-                            if ui.small_button(label).clicked() {
-                                dlg.up = LimitInput { value: v, unit: u };
-                                dlg.up_on = true;
+                egui::Grid::new("limit_grid")
+                    .num_columns(4)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut dlg.up_on, RichText::new("Upload").color(C_UP).strong());
+                        ui.add_enabled_ui(dlg.up_on, |ui| {
+                            ui.horizontal(|ui| dlg.up.show(ui, "limit_up_unit"));
+                        });
+                        ui.label(
+                            RichText::new(format!("= {}", fmt_limit(dlg.up.to_bytes())))
+                                .color(C_DIM)
+                                .monospace(),
+                        );
+                        ui.horizontal(|ui| {
+                            for (label, v, u) in [
+                                ("100 KB/s", 100.0, Unit::KBs),
+                                ("1 MB/s", 1.0, Unit::MBs),
+                                ("5 MB/s", 5.0, Unit::MBs),
+                            ] {
+                                if ui.small_button(label).clicked() {
+                                    dlg.up = LimitInput { value: v, unit: u };
+                                    dlg.up_on = true;
+                                }
                             }
-                        }
-                    });
-                    ui.end_row();
+                        });
+                        ui.end_row();
 
-                    ui.checkbox(&mut dlg.down_on, RichText::new("Download").color(C_DOWN).strong());
-                    ui.add_enabled_ui(dlg.down_on, |ui| {
-                        ui.horizontal(|ui| dlg.down.show(ui, "limit_down_unit"));
-                    });
-                    ui.label(RichText::new(format!("= {}", fmt_limit(dlg.down.to_bytes()))).color(C_DIM).monospace());
-                    ui.horizontal(|ui| {
-                        for (label, v, u) in [("500 KB/s", 500.0, Unit::KBs), ("2 MB/s", 2.0, Unit::MBs), ("10 MB/s", 10.0, Unit::MBs)] {
-                            if ui.small_button(label).clicked() {
-                                dlg.down = LimitInput { value: v, unit: u };
-                                dlg.down_on = true;
+                        ui.checkbox(
+                            &mut dlg.down_on,
+                            RichText::new("Download").color(C_DOWN).strong(),
+                        );
+                        ui.add_enabled_ui(dlg.down_on, |ui| {
+                            ui.horizontal(|ui| dlg.down.show(ui, "limit_down_unit"));
+                        });
+                        ui.label(
+                            RichText::new(format!("= {}", fmt_limit(dlg.down.to_bytes())))
+                                .color(C_DIM)
+                                .monospace(),
+                        );
+                        ui.horizontal(|ui| {
+                            for (label, v, u) in [
+                                ("500 KB/s", 500.0, Unit::KBs),
+                                ("2 MB/s", 2.0, Unit::MBs),
+                                ("10 MB/s", 10.0, Unit::MBs),
+                            ] {
+                                if ui.small_button(label).clicked() {
+                                    dlg.down = LimitInput { value: v, unit: u };
+                                    dlg.down_on = true;
+                                }
                             }
-                        }
+                        });
+                        ui.end_row();
                     });
-                    ui.end_row();
-                });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Upload caps use Windows policy-based QoS and are precise.")
+                    RichText::new(crate::util::text::UP_DIALOG_NOTE)
                         .color(C_DIM)
                         .small(),
                 );
                 ui.label(
-                    RichText::new(
-                        "Download caps work by briefly holding back the program's incoming packets whenever it exceeds its budget, so the sender slows down. The average lands near the limit but is less smooth; video calls and games may stutter under a tight cap.",
-                    )
-                    .color(C_DIM)
-                    .small(),
+                    RichText::new(crate::util::text::DOWN_DIALOG_NOTE)
+                        .color(C_DIM)
+                        .small(),
                 );
                 if dlg.targets.len() > 1 {
-                    ui.label(RichText::new("Each program gets its own caps of this size.").color(C_DIM).small());
+                    ui.label(
+                        RichText::new("Each program gets its own caps of this size.")
+                            .color(C_DIM)
+                            .small(),
+                    );
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -1540,8 +1719,13 @@ impl App {
                     let down = if dlg.down_on { dlg.down.to_bytes() } else { 0 };
                     let any = up > 0 || down > 0;
                     if ui
-                        .add_enabled(any, egui::Button::new("Apply").fill(C_WARN.gamma_multiply(0.4)))
-                        .on_disabled_hover_text("Tick Upload or Download and enter a value above zero")
+                        .add_enabled(
+                            any,
+                            egui::Button::new("Apply").fill(C_WARN.gamma_multiply(0.4)),
+                        )
+                        .on_disabled_hover_text(
+                            "Tick Upload or Download and enter a value above zero",
+                        )
                         .clicked()
                     {
                         actions.push(Action::SetLimit(dlg.targets.clone(), up, down));
@@ -1607,13 +1791,24 @@ impl App {
                     || c.local.to_string().contains(&q)
             })
             .collect();
+        let sort = self.conns_sort;
+        // Columns: 0 App, 1 PID, 2 Proto, 3 Local, 4 Remote, 5 Host, 6 State.
         rows.sort_by(|a, b| {
-            let ea = a.1.remote.is_some();
-            let eb = b.1.remote.is_some();
-            eb.cmp(&ea)
+            let ord = match sort.col {
+                0 => a.0.to_lowercase().cmp(&b.0.to_lowercase()),
+                1 => a.1.pid.cmp(&b.1.pid),
+                2 => a.1.proto.label().cmp(b.1.proto.label()),
+                3 => a.1.local.cmp(&b.1.local),
+                4 => a.1.remote.cmp(&b.1.remote),
+                5 => a.3.to_lowercase().cmp(&b.3.to_lowercase()),
+                _ => a.1.state.cmp(b.1.state),
+            };
+            sort.apply(ord)
+                .then_with(|| b.1.remote.is_some().cmp(&a.1.remote.is_some()))
                 .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
                 .then_with(|| a.1.pid.cmp(&b.1.pid))
         });
+        let sort = &mut self.conns_sort;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -1627,9 +1822,19 @@ impl App {
             .column(Column::initial(260.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(
+                sort_header(
                     &mut h,
-                    &["App", "PID", "Proto", "Local", "Remote", "Host", "State"],
+                    &[
+                        ("App", false),
+                        ("PID", true),
+                        ("Proto", false),
+                        ("Local", false),
+                        ("Remote", false),
+                        ("Host", false),
+                        ("State", false),
+                    ],
+                    0,
+                    sort,
                 );
             })
             .body(|body| {
@@ -1681,7 +1886,10 @@ impl App {
         if s.etw_status != EtwStatus::Running {
             ui.colored_label(
                 C_WARN,
-                "Destination byte counts need traffic capture (administrator).",
+                format!(
+                    "Destination byte counts need traffic capture ({}).",
+                    crate::util::text::ADMIN_LC
+                ),
             );
         }
         ui.add_space(4.0);
@@ -1697,7 +1905,26 @@ impl App {
                     || r.apps.iter().any(|a| a.to_lowercase().contains(&q))
             })
             .collect();
-        rows.sort_by_key(|(r, _)| std::cmp::Reverse(r.down + r.up));
+        let sort = self.dests_sort;
+        // Columns: 0 Block, 1 Host, 2 Address, 3 Received, 4 Sent, 5 Last seen, 6 Apps.
+        rows.sort_by(|(a, ha), (b, hb)| {
+            let ord = match sort.col {
+                0 => s
+                    .blocked_ips
+                    .contains(&a.ip)
+                    .cmp(&s.blocked_ips.contains(&b.ip)),
+                1 => ha.to_lowercase().cmp(&hb.to_lowercase()),
+                2 => a.ip.cmp(&b.ip),
+                3 => a.down.cmp(&b.down),
+                4 => a.up.cmp(&b.up),
+                5 => a.last_seen.cmp(&b.last_seen),
+                _ => a.apps.cmp(&b.apps),
+            };
+            sort.apply(ord)
+                .then_with(|| (b.down + b.up).cmp(&(a.down + a.up)))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+        let sort = &mut self.dests_sort;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -1711,17 +1938,19 @@ impl App {
             .column(Column::initial(80.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(
+                sort_header(
                     &mut h,
                     &[
-                        "Block",
-                        "Host",
-                        "Address",
-                        "Received",
-                        "Sent",
-                        "Last seen",
-                        "Apps",
+                        ("Block", false),
+                        ("Host", false),
+                        ("Address", false),
+                        ("Received", true),
+                        ("Sent", true),
+                        ("Last seen", true),
+                        ("Apps", false),
                     ],
+                    0,
+                    sort,
                 );
             })
             .body(|body| {
@@ -1796,9 +2025,51 @@ impl App {
                 C_BAD,
                 format!("Firewall engine unavailable: {}", self.fw_error),
             );
-            ui.label("Rules below are what was saved last time; they cannot be changed until Reeper runs as administrator.");
+            ui.label(format!("Rules below are what was saved last time; they cannot be changed until Reeper runs as {}.", crate::util::text::ADMIN_LC));
             ui.add_space(6.0);
         }
+
+        ui.label(RichText::new("Startup").strong());
+        ui.horizontal(|ui| {
+            let mut a = self.rules.autostart;
+            if ui
+                .checkbox(
+                    &mut a,
+                    "Start Reeper when I sign in, with full rights and no prompt",
+                )
+                .changed()
+            {
+                actions.push(Action::SetAutostart(a));
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut k = self.rules.keep_running;
+            if ui
+                .checkbox(
+                    &mut k,
+                    "Keep running when the window is closed (it minimizes instead)",
+                )
+                .changed()
+            {
+                actions.push(Action::SetKeepRunning(k));
+            }
+            ui.separator();
+            if ui
+                .button("Quit Reeper")
+                .on_hover_text("Stop Reeper now (rules and limits stay saved)")
+                .clicked()
+            {
+                actions.push(Action::Quit);
+            }
+        });
+        ui.label(
+            RichText::new(crate::util::text::AUTOSTART_NOTE)
+                .color(C_DIM)
+                .small(),
+        );
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             if ui.button("Block a program…").clicked() {
@@ -1880,7 +2151,7 @@ impl App {
                 .strong(),
             );
             ui.label(
-                RichText::new("An address block stops every program talking to that IP or range (e.g. 203.0.113.0/24). A domain block resolves the name now, blocks those addresses, adds a hosts-file entry, and keeps blocking any new address Windows resolves for the domain or its subdomains.")
+                RichText::new(crate::util::text::ADDRESS_NOTE)
                     .color(C_DIM)
                     .small(),
             );
@@ -1937,7 +2208,7 @@ impl App {
             ui.separator();
             ui.label(RichText::new(format!("Blocked programs ({})", blocked.len())).strong());
             ui.label(
-                RichText::new("Blocked programs cannot open any inbound or outbound connection. Rules live in the Windows Filtering Platform and survive reboots.")
+                RichText::new(crate::util::text::PROGRAM_NOTE)
                     .color(C_DIM)
                     .small(),
             );
@@ -1972,7 +2243,7 @@ impl App {
             ui.separator();
             ui.label(RichText::new(format!("Speed limits ({})", limits.len())).strong());
             ui.label(
-                RichText::new("Upload caps use Windows policy-based QoS. Download caps hold back a program's incoming packets whenever it runs over budget, which keeps the average near the limit but is less smooth. Limits persist until removed here.")
+                RichText::new(crate::util::text::LIMITS_NOTE)
                     .color(C_DIM)
                     .small(),
             );
@@ -2117,8 +2388,22 @@ impl App {
             .get(&self.usage_day)
             .map(|m| m.values().collect())
             .unwrap_or_default();
-        rows.sort_by_key(|u| std::cmp::Reverse(u.down + u.up));
+        let sort = self.usage_sort;
+        // Columns: 0 App, 1 Received, 2 Sent, 3 Total, 4 Share, 5 Path.
+        rows.sort_by(|a, b| {
+            let ord = match sort.col {
+                0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                1 => a.down.cmp(&b.down),
+                2 => a.up.cmp(&b.up),
+                3 | 4 => (a.down + a.up).cmp(&(b.down + b.up)),
+                _ => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
+            };
+            sort.apply(ord)
+                .then_with(|| (b.down + b.up).cmp(&(a.down + a.up)))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         let total = rows.iter().map(|u| u.down + u.up).sum::<u64>().max(1) as f32;
+        let sort = &mut self.usage_sort;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -2131,9 +2416,18 @@ impl App {
             .column(Column::initial(160.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
-                header(
+                sort_header(
                     &mut h,
-                    &["App", "Received", "Sent", "Total", "Share", "Path"],
+                    &[
+                        ("App", false),
+                        ("Received", true),
+                        ("Sent", true),
+                        ("Total", true),
+                        ("Share", true),
+                        ("Path", false),
+                    ],
+                    0,
+                    sort,
                 );
             })
             .body(|body| {

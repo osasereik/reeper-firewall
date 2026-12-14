@@ -1,7 +1,9 @@
 # Reeper Firewall and Traffic Management
 
-A small, fast Windows firewall and network-usage monitor written in Rust.
-One executable, no driver, no background service.
+A small, fast firewall and network-usage monitor written in Rust, for
+Windows 10/11 and Linux (developed against Fedora). One executable, no
+kernel driver, no separate service. The user interface is identical on both
+systems; only the engine underneath differs.
 
 What it shows
 
@@ -16,18 +18,39 @@ What it shows
 - **Connections**: every TCP/UDP socket with the owning process, PID, local and
   remote address, host name and state.
 - **Destinations**: where your traffic goes: each remote host with bytes
-  received/sent and which apps talked to it. Names come from the Windows DNS
-  client (what the app actually asked for) with reverse DNS as a fallback.
-  Every row has **IP** and **domain** block buttons.
-- **Rules**: blocked programs, addresses, ranges and domains (type any of them
-  into the box), a file picker to block any .exe, a **Lockdown** kill switch
-  that blocks all new outbound connections, speed limits (per program and for
-  the whole PC, upload and download), and a reset button.
+  received/sent and which apps talked to it. Names come from the DNS answers
+  programs actually received, with reverse DNS as a fallback. Every row has
+  **IP** and **domain** block buttons.
+- **Rules**: startup options, blocked programs, addresses, ranges and domains
+  (type any of them into the box), a file picker to block any program, a
+  **Lockdown** kill switch that blocks all new connections, speed limits (per
+  program and for the whole PC, upload and download), and a reset button.
 - **Usage**: per-app data usage by day, kept on disk for 400 days.
 
-How it works
+Every table sorts by any column: click a header, click again to flip the
+direction.
 
-| Piece | Windows API | Needs admin |
+## Startup and staying running
+
+On the Rules tab:
+
+- **Start Reeper when I sign in** registers Reeper to start with full rights
+  and no prompt. On Windows that is a scheduled task (logon trigger, highest
+  run level, restart on failure). On Linux it is a desktop autostart entry
+  that runs `reeper --autostart`, a small launcher that starts the root
+  instance through `pkexec` and restarts it if it dies, plus a polkit policy
+  (`/usr/share/polkit-1/actions/com.reeper.firewall.policy`) that lets the
+  active desktop user do that without a password.
+- **Keep running when the window is closed** turns the close button into
+  minimize. Use **Quit Reeper** to stop it.
+- Only one Reeper runs at a time. Launching it again brings the existing
+  window back.
+
+## How it works
+
+### Windows
+
+| Piece | API | Needs admin |
 |---|---|---|
 | Connection table | `GetExtendedTcpTable` / `GetExtendedUdpTable` | no |
 | Per-app byte counts | ETW provider `Microsoft-Windows-Kernel-Network` | yes |
@@ -54,20 +77,62 @@ while it is over budget its inbound packets are dropped by a temporary WFP
 filter until it is back under. TCP senders back off and the average settles
 near the limit; it is less smooth than the upload cap and tight caps make
 real-time traffic stutter. Throttle filters live in a dynamic WFP session and
-disappear when Reeper exits. Limits persist until removed in the app.
+disappear when Reeper exits.
 
 An address block adds persistent WFP filters on the remote address (single IP
-or CIDR range) at the connect and accept layers. A domain block resolves the
-name (and `www.`) immediately and blocks those addresses, writes
-`0.0.0.0 name # Reeper` lines to the hosts file, and from then on blocks any
-address the Windows DNS client resolves for the domain or a subdomain.
-Unblocking removes the filters and the hosts lines. Browsers using DNS over
-HTTPS bypass the hosts file and Windows DNS, so for them only the addresses
-known at block time are covered.
+or CIDR range). A domain block resolves the name (and `www.`) immediately and
+blocks those addresses, writes `0.0.0.0 name # Reeper` lines to the hosts
+file, and from then on blocks any address the Windows DNS client resolves for
+the domain or a subdomain. Browsers using DNS over HTTPS bypass the hosts file
+and Windows DNS, so for them only the addresses known at block time are covered.
 
 Data lives in `%LOCALAPPDATA%\Reeper\` (`rules.json`, `usage.json`).
 
+### Linux
+
+Linux firewalls match packets, not programs, so Reeper uses the packet-queue
+approach (the same idea as OpenSnitch): the kernel hands the first packet of
+every new connection to Reeper, which looks up the owning socket and process
+in `/proc` and answers accept or drop.
+
+| Piece | Mechanism | Needs root |
+|---|---|---|
+| Connection table | `/proc/net/{tcp,tcp6,udp,udp6}` joined with `/proc/<pid>/fd` | no (partial) |
+| Per-app byte counts | conntrack accounting (`/proc/net/nf_conntrack`, `nf_conntrack_acct=1`) | yes |
+| Host names | DNS replies copied to a netfilter queue and parsed, + reverse DNS | yes |
+| Program blocking | nftables `ct state new queue` + `NFQUEUE` verdicts by program | yes |
+| Address blocks | nftables sets (`blocked4` / `blocked6`, CIDR aware) | yes |
+| Domain blocks | the sets above, `/etc/hosts` entries, parsed DNS replies | yes |
+| Upload speed limits | `tc` HTB classes per program, chosen by connection mark | yes |
+| Download speed limits | ingress redirected to an IFB device (`reeper0`) with the same HTB tree | yes |
+
+Reeper owns one nftables table, `inet reeper`, and never touches firewalld's
+rules. The queue rules carry the `bypass` flag, so if Reeper is not running
+every packet is simply accepted; program blocks therefore apply only while
+Reeper runs, which is what the autostart option is for. Address blocks and
+lockdown are plain nftables rules and stay until reboot or "Remove all".
+
+When a program is limited, the queue puts a mark on its new connections and
+nftables saves it on the conntrack entry; `tc` filters pick the HTB class by
+that mark. Connections that already existed when a rule was added are killed
+(blocks, via `ss -K`) or re-marked (limits, via `conntrack -U`, needs
+`conntrack-tools`) within a second by the monitor loop.
+
+Reeper starts itself as root through `pkexec` and passes the session's
+display variables through, so the window opens on Wayland or X11. The root
+instance keeps its data in `/var/lib/reeper/`; a plain user run (view only)
+uses `~/.local/share/reeper/`.
+
+Packages needed at run time on Fedora:
+
+```bash
+sudo dnf install nftables iproute iproute-tc polkit      # required
+sudo dnf install conntrack-tools                         # optional, see above
+```
+
 ## Building
+
+### Windows
 
 Rust (stable) is required. Then:
 
@@ -86,30 +151,53 @@ libraries with `dlltool`, which needs `as`. The script looks in
 `%LOCALAPPDATA%\winlibs\mingw64\bin` (a portable WinLibs install) and the
 toolchain's self-contained directory.
 
+### Linux (Fedora)
+
+```bash
+sudo dnf install cargo rust gcc        # or rustup
+./build.sh --release                   # -> target/release/reeper
+./build.sh --install                   # also copies it to /usr/local/bin and adds a menu entry
+```
+
+The GUI loads libwayland / libX11 at run time, so there are no `-devel`
+packages to install for the build. The binary runs on either session type.
+
 ## Command line
 
 ```
-reeper.exe                 launch the GUI (asks for administrator rights)
-reeper.exe --no-elevate    launch without the UAC prompt (view only)
-reeper.exe --tab apps      start on a tab: overview, apps, connections, destinations, rules, usage
-reeper.exe --snapshot      print the current connection table and exit (debug builds only)
+reeper                 launch the GUI (asks for administrator / root rights)
+reeper --no-elevate    launch without the elevation prompt (view only)
+reeper --minimized     start with the window minimized (used by autostart)
+reeper --autostart     Linux only: launcher that keeps a root instance running
+reeper --tab apps      start on a tab: overview, apps, connections, destinations, rules, usage
+reeper --snapshot      print the current connection table and exit
 ```
 
 ## Layout
 
 ```
-src/main.rs            entry point, UAC relaunch, --snapshot
-src/app.rs             egui user interface
-src/state.rs           shared state between monitor threads and the UI
-src/store.rs           rules.json / usage.json persistence
-src/shaper.rs          upload limits via Windows QoS policies (PowerShell NetQos)
-src/throttle.rs        download limiter: token bucket + temporary WFP inbound filters
-src/domains.rs         domain blocking helpers: lookup, hosts file, DNS flush
-src/firewall/mod.rs    Windows Filtering Platform wrapper
-src/monitor/mod.rs     1 s poll loop: merges sockets, ETW bytes, DNS names
-src/monitor/conns.rs   TCP/UDP table with owning PIDs
-src/monitor/procs.rs   PID -> executable path cache
-src/monitor/etw.rs     ETW session (kernel network + DNS client events)
-src/monitor/dns.rs     reverse DNS worker threads
-src/util.rs            formatting, wide strings, admin check
+src/main.rs              entry point, elevation, single instance, --autostart launcher
+src/app.rs               egui user interface (shared by both platforms)
+src/state.rs             shared state between monitor threads and the UI
+src/store.rs             rules.json / usage.json persistence
+src/autostart.rs         scheduled task (Windows) / autostart entry + polkit policy (Linux)
+src/single.rs            one-instance lock and "raise the window" request
+src/domains.rs           domain blocking helpers: lookup, hosts file, DNS flush
+src/util.rs              formatting, date, privilege check, platform wording
+src/firewall/mod.rs      Firewall API + shared types; windows.rs = WFP, linux.rs = nftables + queue
+src/shaper/              upload limits: windows.rs = QoS policies, linux.rs = tc
+src/throttle/            download limits: windows.rs = pulsed WFP block, linux.rs = tc on IFB
+src/monitor/mod.rs       1 s poll loop: merges sockets, byte counts, DNS names
+src/monitor/conns.rs     TCP/UDP table with owning PIDs (both platforms)
+src/monitor/procs.rs     PID -> executable path cache (both platforms)
+src/monitor/windows.rs   ETW session (kernel network + DNS client events)
+src/monitor/linux.rs     conntrack accounting + enforcement on existing connections
+src/monitor/dns.rs       reverse DNS worker threads
+src/linux/procfs.rs      /proc socket table, inode -> PID, interface list
+src/linux/conntrack.rs   nf_conntrack parser
+src/linux/nft.rs         nftables ruleset generation
+src/linux/queue.rs       NFQUEUE handlers (verdicts, marks, DNS parsing)
+src/linux/tc.rs          HTB / IFB shaping
+src/linux/enforce.rs     kill or re-mark existing connections
+src/linux/dnsparse.rs    minimal DNS reply parser
 ```

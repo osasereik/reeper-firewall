@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
 fn data_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("Reeper");
@@ -19,12 +20,39 @@ fn data_dir() -> PathBuf {
     dir
 }
 
+/// Linux: the root instance (the one that can enforce anything) keeps its
+/// data system-wide in /var/lib/reeper; a plain user run uses XDG data.
+#[cfg(not(windows))]
+fn data_dir() -> PathBuf {
+    let dir = if crate::util::is_admin() {
+        PathBuf::from("/var/lib/reeper")
+    } else {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("reeper")
+    };
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    dir
+}
+
 pub fn rules_path() -> PathBuf {
     data_dir().join("rules.json")
 }
 
 pub fn usage_path() -> PathBuf {
     data_dir().join("usage.json")
+}
+
+/// Marker a second launch leaves for the running instance ("show yourself").
+pub fn raise_path() -> PathBuf {
+    data_dir().join("raise")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn data_file(name: &str) -> PathBuf {
+    data_dir().join(name)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -83,6 +111,12 @@ pub struct Rules {
     pub blocked_ips: Vec<IpRule>,
     #[serde(default)]
     pub blocked_domains: Vec<DomainRule>,
+    /// Start at sign-in with full rights (scheduled task / autostart entry).
+    #[serde(default)]
+    pub autostart: bool,
+    /// Closing the window minimizes it instead of quitting.
+    #[serde(default)]
+    pub keep_running: bool,
 }
 
 impl Rules {

@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
-
 use crate::state::ProcIdent;
 
+#[cfg(windows)]
 pub fn image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
     if pid == 0 || pid == 4 {
         return None;
     }
@@ -29,21 +30,42 @@ pub fn image_path(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+/// Linux: `/proc/<pid>/exe`. Binaries replaced while running show up with a
+/// " (deleted)" suffix, which is stripped so rules still match.
+#[cfg(target_os = "linux")]
+pub fn image_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let s = p.to_string_lossy().into_owned();
+    let s = s.strip_suffix(" (deleted)").unwrap_or(&s).to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub fn ident_for(pid: u32) -> ProcIdent {
     match pid {
         0 => ProcIdent {
             key: "pid:0".into(),
-            name: "System (idle / unknown)".into(),
+            name: if cfg!(windows) {
+                "System (idle / unknown)".into()
+            } else {
+                "Kernel / forwarded / unknown".into()
+            },
             path: String::new(),
         },
-        4 => ProcIdent {
+        4 if cfg!(windows) => ProcIdent {
             key: "system".into(),
             name: "System (kernel)".into(),
             path: "System".into(),
         },
         _ => match image_path(pid) {
             Some(path) => ProcIdent {
-                key: path.to_lowercase(),
+                key: crate::util::app_key(&path),
                 name: crate::util::file_name_of(&path),
                 path,
             },

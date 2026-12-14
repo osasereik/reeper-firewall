@@ -1,45 +1,65 @@
-//! Monitor threads: connection polling, ETW traffic accounting, reverse DNS.
+//! Monitor threads: connection polling, per-app traffic accounting, reverse DNS.
+//!
+//! The poll loop is shared. Traffic accounting comes from a platform capture
+//! backend: ETW on Windows (`windows.rs`), conntrack accounting plus parsed
+//! DNS replies on Linux (`linux.rs`).
 
 pub mod conns;
 pub mod dns;
-pub mod etw;
 pub mod procs;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as capture;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as capture;
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
-
-use crate::state::{AppInfo, Conn, EtwStatus, Proto, RemoteInfo, Shared};
+use crate::state::{AppInfo, Conn, EtwStatus, ProcIdent, Proto, RemoteInfo, Shared};
 use crate::util::is_public_ip;
-use etw::NetEvent;
 
-static TRACE: OnceLock<Mutex<Option<ferrisetw::UserTrace>>> = OnceLock::new();
+/// What the capture backend reports.
+pub enum NetEvent {
+    Traffic {
+        proc: Arc<ProcIdent>,
+        bytes: u64,
+        outbound: bool,
+        daddr: IpAddr,
+        saddr: IpAddr,
+    },
+    Dns {
+        ip: IpAddr,
+        name: String,
+    },
+}
 
 /// Spawn all monitoring threads. Returns immediately.
 pub fn start(shared: Shared) {
     let (tx, rx) = channel::<NetEvent>();
 
-    // ETW is only possible when elevated; try anyway and record the outcome.
+    // Capture is only possible when elevated; try anyway and record the outcome.
     {
         let shared = shared.clone();
         std::thread::Builder::new()
-            .name("reeper-etw".into())
-            .spawn(move || match etw::start(tx) {
-                Ok(trace) => {
-                    let _ = TRACE.set(Mutex::new(Some(trace)));
-                    shared.lock().etw_status = EtwStatus::Running;
-                }
+            .name("reeper-capture".into())
+            .spawn(move || match capture::start(tx) {
+                Ok(()) => shared.lock().etw_status = EtwStatus::Running,
                 Err(e) => {
                     let mut s = shared.lock();
                     s.etw_status = EtwStatus::Failed;
                     s.etw_error = e;
                 }
             })
-            .expect("spawn etw thread");
+            .expect("spawn capture thread");
     }
 
     std::thread::Builder::new()
@@ -48,14 +68,9 @@ pub fn start(shared: Shared) {
         .expect("spawn poll thread");
 }
 
-/// Stop the ETW session (call on exit so no orphan session is left running).
+/// Stop the capture backend (call on exit so nothing is left running).
 pub fn stop() {
-    if let Some(m) = TRACE.get() {
-        if let Some(t) = m.lock().take() {
-            let _ = t.stop();
-        }
-    }
-    let _ = ferrisetw::trace::stop_trace_by_name(etw::TRACE_NAME);
+    capture::stop();
 }
 
 fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
