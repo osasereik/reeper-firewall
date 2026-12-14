@@ -173,7 +173,22 @@ impl Owners {
         self.map.get(&inode).copied()
     }
 
+    /// Owner of one socket, rescanning when it is unknown. Unlike `refresh`
+    /// this keeps every other entry: the map is shared with the monitor and
+    /// the other queue thread, and trimming it to one inode here would leave
+    /// the next new connection without an owner (and so without a verdict).
+    pub fn lookup(&mut self, inode: u64) -> Option<u32> {
+        if inode == 0 {
+            return None;
+        }
+        if !self.map.contains_key(&inode) && self.last_scan.elapsed() > Duration::from_millis(40) {
+            self.rescan();
+        }
+        self.map.get(&inode).copied()
+    }
+
     /// Make sure the given inodes are mapped when possible; drop stale ones.
+    /// Pass the whole socket table: anything not listed is forgotten.
     pub fn refresh(&mut self, inodes: impl Iterator<Item = u64>) {
         let wanted: HashSet<u64> = inodes.filter(|i| *i != 0).collect();
         let missing = wanted.iter().any(|i| !self.map.contains_key(i));
@@ -250,6 +265,17 @@ pub fn interfaces() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_keeps_other_owners() {
+        let mut o = Owners::new();
+        o.last_scan = Instant::now(); // no rescan: only the map is under test
+        o.map.insert(11, 100);
+        o.map.insert(22, 200);
+        assert_eq!(o.lookup(11), Some(100));
+        assert_eq!(o.lookup(22), Some(200));
+        assert_eq!(o.lookup(0), None);
+    }
 
     #[test]
     fn parses_proc_addresses() {
