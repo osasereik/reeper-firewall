@@ -5,8 +5,28 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Set once by the background service so its data lives system-wide
+/// (`%ProgramData%\Reeper`) rather than in a user profile.
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = DATA_DIR_OVERRIDE.set(dir);
+}
+
+/// Where the Windows service keeps rules and usage.
 #[cfg(windows)]
-fn data_dir() -> PathBuf {
+pub fn service_data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Reeper")
+}
+
+/// The signed-in user's own data folder (used when no service runs).
+#[cfg(windows)]
+pub fn user_data_dir() -> PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("Reeper");
     if !dir.exists() {
@@ -20,10 +40,34 @@ fn data_dir() -> PathBuf {
     dir
 }
 
+#[cfg(windows)]
+fn data_dir() -> PathBuf {
+    if let Some(d) = DATA_DIR_OVERRIDE.get() {
+        return d.clone();
+    }
+    if let Some(d) = env_data_dir() {
+        return d;
+    }
+    user_data_dir()
+}
+
+/// `REEPER_DATA_DIR`: keep rules and usage somewhere else (testing).
+fn env_data_dir() -> Option<PathBuf> {
+    let d = PathBuf::from(std::env::var_os("REEPER_DATA_DIR")?);
+    let _ = std::fs::create_dir_all(&d);
+    Some(d)
+}
+
 /// Linux: the root instance (the one that can enforce anything) keeps its
 /// data system-wide in /var/lib/reeper; a plain user run uses XDG data.
 #[cfg(not(windows))]
 fn data_dir() -> PathBuf {
+    if let Some(d) = DATA_DIR_OVERRIDE.get() {
+        return d.clone();
+    }
+    if let Some(d) = env_data_dir() {
+        return d;
+    }
     let dir = if crate::util::is_admin() {
         PathBuf::from("/var/lib/reeper")
     } else {

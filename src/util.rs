@@ -28,6 +28,23 @@ pub fn fmt_rate(bytes_per_sec: f64) -> String {
     }
 }
 
+/// Human-readable cap, e.g. "500 KB/s".
+pub fn fmt_limit(b: u64) -> String {
+    fmt_rate(b as f64)
+}
+
+/// Both caps in one short string, e.g. "↑500 KB/s ↓2 MB/s".
+pub fn fmt_limits(up: u64, down: u64) -> String {
+    let mut parts = Vec::new();
+    if up > 0 {
+        parts.push(format!("↑{}", fmt_limit(up)));
+    }
+    if down > 0 {
+        parts.push(format!("↓{}", fmt_limit(down)));
+    }
+    parts.join(" ")
+}
+
 pub fn fmt_ago(secs: u64) -> String {
     if secs < 5 {
         "now".into()
@@ -118,7 +135,10 @@ pub mod text {
     pub const LIMITS_NOTE: &str = "Upload and download caps are tc HTB classes picked by connection mark; downloads are shaped on an IFB device. Existing connections are re-marked within a second when conntrack-tools is installed. Reeper re-applies limits each time it starts.";
 
     #[cfg(windows)]
-    pub const AUTOSTART_NOTE: &str = "Startup uses a scheduled task that runs at sign-in with administrator rights (no UAC prompt) and restarts Reeper if it crashes. Launching Reeper while it is already running brings the existing window back.";
+    pub const SERVICE_NOTE: &str = "The background service runs as SYSTEM from the moment Windows boots, before any sign-in and before the network comes up, and keeps enforcing rules, speed limits and usage accounting when this window is closed. Windows restarts it if it crashes. With the service installed this window needs no administrator prompt.";
+
+    #[cfg(windows)]
+    pub const AUTOSTART_NOTE: &str = "Without the service, startup uses a scheduled task that runs at sign-in with administrator rights (no UAC prompt) and restarts Reeper if it crashes. With the service, it is a plain per-user startup entry that opens the window. Launching Reeper while it is already running brings the existing window back.";
     #[cfg(not(windows))]
     pub const AUTOSTART_NOTE: &str = "Startup adds a desktop autostart entry plus a polkit policy so Reeper can start as root without a password prompt; the launcher restarts it if it crashes. Launching Reeper while it is already running brings the existing window back.";
 
@@ -154,6 +174,39 @@ mod platform {
 
     pub fn is_admin() -> bool {
         unsafe { IsUserAnAdmin() != 0 }
+    }
+
+    /// Run this executable elevated with `args`, wait for it, and return its
+    /// exit code. `Err` when the UAC prompt was declined or the launch failed.
+    pub fn run_elevated_wait(args: &[&str]) -> Result<u32, String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject, INFINITE,
+        };
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS};
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find own path: {e}"))?;
+        let verb = to_wide("runas");
+        let file = to_wide(&exe.to_string_lossy());
+        let params = to_wide(&args.join(" "));
+        let mut info: windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW =
+            unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = 0; // SW_HIDE
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 || info.hProcess.is_null() {
+            return Err("the administrator prompt was declined".into());
+        }
+        unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+        let mut code: u32 = 1;
+        unsafe {
+            GetExitCodeProcess(info.hProcess, &mut code);
+            CloseHandle(info.hProcess);
+        }
+        Ok(code)
     }
 
     /// Re-launch this executable through UAC ("runas"). Returns true if the new

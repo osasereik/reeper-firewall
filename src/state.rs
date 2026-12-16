@@ -6,10 +6,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
-use crate::store::UsageDb;
+use crate::store::{Rules, UsageDb};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// `Instant` on the wire: seconds since it happened, so a snapshot taken by
+/// the service still reads correctly in the window.
+mod ago {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::{Duration, Instant};
+
+    pub fn serialize<S: Serializer>(t: &Instant, s: S) -> Result<S::Ok, S::Error> {
+        t.elapsed().as_secs_f64().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Instant, D::Error> {
+        let secs = f64::deserialize(d)?;
+        let now = Instant::now();
+        Ok(now
+            .checked_sub(Duration::from_secs_f64(secs.max(0.0)))
+            .unwrap_or(now))
+    }
+}
+
+/// A short status message for the person using the window.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Notice {
+    pub seq: u64,
+    pub msg: String,
+    pub is_err: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Proto {
     Tcp,
     Udp,
@@ -25,7 +53,7 @@ impl Proto {
 }
 
 /// Identity of a process, keyed by its executable path.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcIdent {
     /// Lower-cased full path (or `system` / `pid:N` for special cases).
     pub key: String,
@@ -35,17 +63,17 @@ pub struct ProcIdent {
     pub path: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conn {
     pub pid: u32,
     pub app_key: String,
     pub proto: Proto,
     pub local: SocketAddr,
     pub remote: Option<SocketAddr>,
-    pub state: &'static str,
+    pub state: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppInfo {
     pub key: String,
     pub name: String,
@@ -58,6 +86,7 @@ pub struct AppInfo {
     pub session_up: u64,
     pub today_down: u64,
     pub today_up: u64,
+    #[serde(with = "ago")]
     pub last_seen: Instant,
     /// Bytes accumulated since the last tick (drained by the poller).
     pub acc_down: u64,
@@ -89,22 +118,27 @@ impl AppInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteInfo {
     pub ip: IpAddr,
     pub down: u64,
     pub up: u64,
     pub apps: BTreeSet<String>,
+    #[serde(with = "ago")]
     pub last_seen: Instant,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum EtwStatus {
     Starting,
     Running,
     Failed,
 }
 
+/// Everything the window shows. In the normal (local) mode the monitor and
+/// engine threads write it directly; with the background service it is
+/// serialized over a pipe once a second.
+#[derive(Serialize, Deserialize)]
 pub struct State {
     pub apps: HashMap<String, AppInfo>,
     pub conns: Vec<Conn>,
@@ -137,8 +171,26 @@ pub struct State {
     pub etw_status: EtwStatus,
     pub etw_error: String,
     pub events_seen: u64,
+    /// Not part of the snapshot: fetched separately because it is large.
+    #[serde(skip)]
     pub usage: UsageDb,
     pub today: String,
+
+    /// The engine's view of the saved rules, published after every change.
+    pub rules: Rules,
+    pub fw_ok: bool,
+    pub fw_error: String,
+    pub shaper_pending: usize,
+    pub throttle_error: Option<String>,
+    /// Recent messages from the engine (ring of the last few), with sequence numbers.
+    pub notices: VecDeque<Notice>,
+    pub notice_seq: u64,
+    /// Set when this state comes from the background service.
+    pub service_pid: Option<u32>,
+    /// Window side: why the last service call failed, if it did.
+    #[serde(skip)]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub service_error: Option<String>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -190,7 +242,29 @@ impl State {
             events_seen: 0,
             usage,
             today,
+            rules: Rules::default(),
+            fw_ok: false,
+            fw_error: String::new(),
+            shaper_pending: 0,
+            throttle_error: None,
+            notices: VecDeque::new(),
+            notice_seq: 0,
+            service_pid: None,
+            service_error: None,
         }))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn push_notice(&mut self, msg: String, is_err: bool) {
+        self.notice_seq += 1;
+        self.notices.push_back(Notice {
+            seq: self.notice_seq,
+            msg,
+            is_err,
+        });
+        while self.notices.len() > 32 {
+            self.notices.pop_front();
+        }
     }
 
     pub fn host_for(&self, ip: &IpAddr) -> Option<&str> {

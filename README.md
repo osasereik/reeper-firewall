@@ -33,13 +33,39 @@ What it shows
 Every table sorts by any column: click a header, click again to flip the
 direction.
 
+## Background service (Windows)
+
+Reeper can run as a Windows service so the firewall is always on:
+
+- **Install service** on the Rules tab registers `ReeperFirewall` (one
+  administrator prompt). It runs as SYSTEM, starts automatically at boot
+  right after the Base Filtering Engine, before anyone signs in and before
+  the network is up, and Windows restarts it if it ever crashes. Program,
+  address and domain blocks, speed limits and per-app usage accounting all
+  happen in the service, so closing or quitting the window changes nothing.
+- With the service installed the window is a plain client: it opens without
+  an administrator prompt and talks to the service over a named pipe
+  (`\\.\pipe\ReeperFirewall`, open to the signed-in user, administrators
+  and SYSTEM). The status bar shows "Service: running".
+- Program blocks are persistent Windows Filtering Platform filters, so they
+  are enforced by Windows itself from the moment the filtering engine starts,
+  even before the service is up.
+- Installing copies the rules and usage history to `%ProgramData%\Reeper\`;
+  **Remove service** stops it, unregisters it and copies the data back to the
+  user's folder. The window relaunches itself after either change. The
+  service writes a log to `%ProgramData%\Reeper\service.log`.
+- Without the service, Reeper works as before: the window itself runs
+  elevated and enforces everything while it is open.
+
 ## Startup and staying running
 
 On the Rules tab:
 
 - **Start Reeper when I sign in** registers Reeper to start with full rights
   and no prompt. On Windows that is a scheduled task (logon trigger, highest
-  run level, restart on failure). On Linux it is a desktop autostart entry
+  run level, restart on failure); with the background service installed it
+  is instead a per-user startup entry that just opens the window, since the
+  service already runs. On Linux it is a desktop autostart entry
   that runs `reeper --autostart`, a small launcher that starts the root
   instance through `pkexec` and restarts it if it dies, plus a polkit policy
   (`/usr/share/polkit-1/actions/com.reeper.firewall.policy`) that lets the
@@ -89,7 +115,9 @@ file, and from then on blocks any address the Windows DNS client resolves for
 the domain or a subdomain. Browsers using DNS over HTTPS bypass the hosts file
 and Windows DNS, so for them only the addresses known at block time are covered.
 
-Data lives in `%LOCALAPPDATA%\Reeper\` (`rules.json`, `usage.json`).
+Data lives in `%LOCALAPPDATA%\Reeper\` (`rules.json`, `usage.json`), or in
+`%ProgramData%\Reeper\` once the background service is installed. Set
+`REEPER_DATA_DIR` to keep it somewhere else (useful for testing).
 
 ### Linux
 
@@ -174,14 +202,26 @@ reeper --minimized     start with the window minimized (used by autostart)
 reeper --autostart     Linux only: launcher that keeps a root instance running
 reeper --tab apps      start on a tab: overview, apps, connections, destinations, rules, usage
 reeper --snapshot      print the current connection table and exit
+
+Windows service:
+reeper --install-service    register and start the background service (administrator)
+reeper --uninstall-service  stop and remove it (administrator)
+reeper --service            what Windows runs; not for use by hand
+reeper --service-console    run the engine in the current console instead (testing)
 ```
+
+Environment: `REEPER_DATA_DIR` moves the data folder; `REEPER_ALLOW_SECOND_INSTANCE=1`
+lets a second window open beside a running one (for checking UI changes).
 
 ## Layout
 
 ```
-src/main.rs              entry point, elevation, single instance, --autostart launcher
+src/main.rs              entry point, elevation, single instance, service/--autostart launchers
 src/app.rs               egui user interface (shared by both platforms)
-src/state.rs             shared state between monitor threads and the UI
+src/engine.rs            enforcement core: rules, blocks, limits (in the window or the service)
+src/service.rs           Windows service: SCM entry point, install/uninstall/status
+src/ipc.rs               Windows: named pipe between the window and the service
+src/state.rs             shared state between monitor threads and the UI (serializable)
 src/store.rs             rules.json / usage.json persistence
 src/dates.rs             date-range presets for the Usage tab
 src/autostart.rs         scheduled task (Windows) / autostart entry + polkit policy (Linux)

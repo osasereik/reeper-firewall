@@ -7,6 +7,20 @@
 //! it dies; a polkit policy lets the active user do that without a password.
 
 pub use platform::{disable, enable};
+#[cfg(windows)]
+pub use platform::{disable_user, enable_user};
+
+/// Linux has no service mode yet; the per-user variants fall back to the
+/// normal autostart entry.
+#[cfg(not(windows))]
+pub fn enable_user() -> Result<(), String> {
+    enable()
+}
+
+#[cfg(not(windows))]
+pub fn disable_user() -> Result<(), String> {
+    disable()
+}
 
 #[cfg(windows)]
 mod platform {
@@ -78,6 +92,8 @@ mod platform {
     }
 
     pub fn enable() -> Result<(), String> {
+        // Only one kind of startup entry at a time.
+        let _ = remove_user_entry();
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot find own path: {e}"))?
             .to_string_lossy()
@@ -121,6 +137,49 @@ mod platform {
             Err(e) if e.contains("cannot find") || e.contains("does not exist") => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// Per-user startup entry, no administrator rights needed: opens the
+    /// window at sign-in while the background service does the real work.
+    pub fn enable_user() -> Result<(), String> {
+        // Only one kind of startup entry at a time (may fail without admin).
+        let _ = disable();
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot find own path: {e}"))?
+            .to_string_lossy()
+            .into_owned();
+        run_quiet(
+            "reg",
+            &[
+                "add",
+                RUN_KEY,
+                "/v",
+                "Reeper",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &format!("\"{exe}\" --minimized"),
+                "/f",
+            ],
+        )
+        .map(|_| ())
+    }
+
+    fn remove_user_entry() -> Result<(), String> {
+        match run_quiet("reg", &["delete", RUN_KEY, "/v", "Reeper", "/f"]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_lowercase().contains("unable to find") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn disable_user() -> Result<(), String> {
+        remove_user_entry()?;
+        // Best effort: an elevated task left over from before the service.
+        let _ = disable();
+        Ok(())
     }
 }
 

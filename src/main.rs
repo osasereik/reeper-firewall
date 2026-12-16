@@ -6,10 +6,15 @@ mod app;
 mod autostart;
 mod dates;
 mod domains;
+mod engine;
 mod firewall;
+#[cfg(windows)]
+mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
 mod monitor;
+#[cfg(windows)]
+mod service;
 mod shaper;
 mod single;
 mod state;
@@ -18,9 +23,25 @@ mod throttle;
 mod util;
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // The service has no console: log to a file next to its data instead.
+    #[cfg(windows)]
+    let log_file = if args.iter().any(|a| a == "--service") {
+        std::fs::File::create(store::service_data_dir().join("service.log")).ok()
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let log_file: Option<std::fs::File> = None;
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
+    if let Some(f) = log_file {
+        logger
+            .filter_level(log::LevelFilter::Info)
+            .target(env_logger::Target::Pipe(Box::new(f)));
+    }
+    logger.init();
 
     // Environment handed over by the launcher (pkexec strips it).
     for i in 0..args.len() {
@@ -46,13 +67,34 @@ fn main() {
         }
     }
 
+    #[cfg(windows)]
+    {
+        if args.iter().any(|a| a == "--service") {
+            if let Err(e) = service::run() {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if args.iter().any(|a| a == "--service-console") {
+            service::run_console();
+            return;
+        }
+        if args.iter().any(|a| a == "--install-service") {
+            finish(service::install());
+        }
+        if args.iter().any(|a| a == "--uninstall-service") {
+            finish(service::uninstall());
+        }
+    }
+
     if args.iter().any(|a| a == "--snapshot") {
         snapshot();
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Reeper Firewall and Traffic Management\n  (no args)      launch the GUI (asks for {0} rights)\n  --no-elevate   launch without asking for {0} rights (view only)\n  --minimized    start with the window minimized (used by autostart)\n  --tab <name>   start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot     print the current connection table and exit",
+            "Reeper Firewall and Traffic Management\n  (no args)            launch the GUI (asks for {0} rights unless the service runs)\n  --no-elevate         launch without asking for {0} rights (view only)\n  --minimized          start with the window minimized (used by autostart)\n  --tab <name>         start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot           print the current connection table and exit\n  --install-service    register and start the Windows background service ({0})\n  --uninstall-service  stop and remove the background service ({0})\n  --service            run as the background service (used by Windows)\n  --service-console    run the engine in this console instead (for testing)",
             util::text::ADMIN_LC
         );
         return;
@@ -66,7 +108,12 @@ fn main() {
         single::request_raise();
         return;
     }
-    if !util::is_admin() && !args.iter().any(|a| a == "--no-elevate") {
+    // With the background service running, the window needs no rights of its own.
+    #[cfg(windows)]
+    let remote = ipc::hello().is_some();
+    #[cfg(not(windows))]
+    let remote = false;
+    if !remote && !util::is_admin() && !args.iter().any(|a| a == "--no-elevate") {
         // The elevated child needs the lock; hand it over by releasing ours.
         single::release();
         if util::relaunch_elevated(&[]) {
@@ -87,10 +134,27 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(|t| t.to_lowercase());
 
-    let usage = store::UsageDb::load();
-    let shared = state::State::new(usage);
-    let throttle = throttle::Throttle::start();
-    monitor::start(shared.clone());
+    let want_usage = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (shared, backend) = if remote {
+        #[cfg(windows)]
+        {
+            let shared = state::State::new(store::UsageDb::default());
+            let (s2, w2) = (shared.clone(), want_usage.clone());
+            std::thread::Builder::new()
+                .name("reeper-service-poll".into())
+                .spawn(move || ipc::poll_loop(s2, w2))
+                .expect("spawn poll thread");
+            (shared, app::Backend::Remote)
+        }
+        #[cfg(not(windows))]
+        unreachable!()
+    } else {
+        let usage = store::UsageDb::load();
+        let shared = state::State::new(usage);
+        monitor::start(shared.clone());
+        let engine = engine::Engine::start(shared.clone());
+        (shared, app::Backend::Local(engine))
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -104,14 +168,30 @@ fn main() {
         options,
         Box::new(move |cc| {
             Ok(Box::new(app::App::new(
-                cc, shared, throttle, start_tab, minimized,
+                cc, shared, backend, want_usage, start_tab, minimized,
             )))
         }),
     );
-    monitor::stop();
+    if !remote {
+        monitor::stop();
+    }
     if let Err(e) = result {
         eprintln!("Reeper failed to start the window: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Exit after a service install/remove, leaving the error (if any) where the
+/// window that launched this elevated helper can read it.
+#[cfg(windows)]
+fn finish(r: Result<(), String>) -> ! {
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("{e}");
+            let _ = std::fs::write(store::data_file("service-error.txt"), &e);
+            std::process::exit(1)
+        }
     }
 }
 

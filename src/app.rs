@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -9,12 +11,10 @@ use egui_extras::{Column, DatePickerButton, TableBuilder};
 use jiff::civil::Date;
 
 use crate::dates::{self, Period};
-use crate::firewall::{Firewall, Installed, Target};
-use crate::shaper::{Outcome, Shaper};
+use crate::engine::{Action, Engine, Notice};
 use crate::state::{AppInfo, EtwStatus, Shared, State};
-use crate::store::{DomainRule, Rules};
-use crate::throttle::Throttle;
-use crate::util::{fmt_ago, fmt_bytes, fmt_rate};
+use crate::store::Rules;
+use crate::util::{fmt_ago, fmt_bytes, fmt_limit, fmt_limits, fmt_rate};
 
 const C_DOWN: Color32 = Color32::from_rgb(86, 170, 255);
 const C_UP: Color32 = Color32::from_rgb(255, 160, 70);
@@ -67,36 +67,6 @@ impl SortState {
 
 fn fcmp(a: f64, b: f64) -> std::cmp::Ordering {
     a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-}
-
-enum Action {
-    SetAutostart(bool),
-    SetKeepRunning(bool),
-    Quit,
-    Block(String, String),
-    Unblock(String),
-    /// Block several programs at once: (path, name) pairs.
-    BlockMany(Vec<(String, String)>),
-    UnblockMany(Vec<String>),
-    Lockdown(bool),
-    RemoveAll,
-    PickAndBlock,
-    /// Set caps (upload, download in bytes/s; 0 = none) on several programs: (path, name) pairs.
-    SetLimit(Vec<(String, String)>, u64, u64),
-    ClearLimit(String),
-    /// PC-wide upload cap.
-    SetGlobalLimit(Option<u64>),
-    /// PC-wide download cap.
-    SetGlobalDownLimit(Option<u64>),
-    /// Text typed by the user: an address, a range or a domain.
-    BlockTyped(String),
-    /// (address or CIDR, note for display)
-    BlockIp(String, String),
-    UnblockIp(String),
-    BlockDomain(String),
-    UnblockDomain(String),
-    /// The monitor saw `ip` resolved for blocked `domain`.
-    DomainHit(String, IpAddr),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,13 +160,30 @@ impl LimitDialog {
     }
 }
 
+/// Who does the enforcement work.
+pub enum Backend {
+    /// The engine runs inside this (elevated) window.
+    Local(Engine),
+    /// The Windows background service runs it; this window only talks to it.
+    #[cfg(windows)]
+    Remote,
+}
+
 pub struct App {
     shared: Shared,
-    fw: Option<Firewall>,
-    fw_error: String,
-    rules: Rules,
-    shaper: Shaper,
-    throttle: Throttle,
+    backend: Backend,
+    /// Mirror of the engine's keep-running flag, read after the state lock is released.
+    keep_running: bool,
+    /// Highest service notice already shown.
+    last_notice_seq: u64,
+    /// Tells the service poller to fetch the (large) usage table.
+    want_usage: Arc<AtomicBool>,
+    /// Text inputs are filled from the rules once they are known.
+    inputs_seeded: bool,
+    /// Relaunch the window after a service install/remove, so it picks the right mode.
+    restart: bool,
+    #[cfg(windows)]
+    service_status: Option<(crate::service::Status, Instant)>,
     tab: Tab,
     search: String,
     selected_app: Option<String>,
@@ -226,28 +213,12 @@ pub struct App {
     last_raise_check: Instant,
 }
 
-/// Human-readable cap, e.g. "500 KB/s".
-fn fmt_limit(b: u64) -> String {
-    fmt_rate(b as f64)
-}
-
-/// Both caps in one short string, e.g. "↑500 KB/s ↓2 MB/s".
-fn fmt_limits(up: u64, down: u64) -> String {
-    let mut parts = Vec::new();
-    if up > 0 {
-        parts.push(format!("↑{}", fmt_limit(up)));
-    }
-    if down > 0 {
-        parts.push(format!("↓{}", fmt_limit(down)));
-    }
-    parts.join(" ")
-}
-
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         shared: Shared,
-        throttle: Throttle,
+        backend: Backend,
+        want_usage: Arc<AtomicBool>,
         start_tab: Option<String>,
         start_minimized: bool,
     ) -> Self {
@@ -257,34 +228,19 @@ impl App {
             style.spacing.button_padding = egui::vec2(10.0, 4.0);
         });
 
-        let mut rules = Rules::load();
-        // Keep the startup registration pointing at this executable.
-        if rules.autostart && crate::util::is_admin() {
-            std::thread::spawn(|| {
-                if let Err(e) = crate::autostart::enable() {
-                    log::warn!("autostart refresh failed: {e}");
-                }
-            });
-        }
-        let mut fw_error = String::new();
-        let fw = match Firewall::open() {
-            Ok(fw) => Some(fw),
-            Err(e) => {
-                fw_error = e;
-                None
-            }
-        };
-
         let mut app = Self {
             usage_period: Period::Today,
             usage_from: dates::today(),
             usage_to: dates::today(),
             shared,
-            fw,
-            fw_error,
-            rules: Rules::default(),
-            shaper: Shaper::new(),
-            throttle,
+            backend,
+            keep_running: false,
+            last_notice_seq: 0,
+            want_usage,
+            inputs_seeded: false,
+            restart: false,
+            #[cfg(windows)]
+            service_status: None,
             checked: HashSet::new(),
             limit_dialog: None,
             global_limit_input: LimitInput::from_bytes(None),
@@ -313,573 +269,79 @@ impl App {
             last_raise_check: Instant::now(),
         };
 
-        // Reconcile saved rules with what is really installed in WFP.
-        if let Some(fw) = &app.fw {
-            match fw.list() {
-                Ok(listed) => {
-                    let mut lockdown = false;
-                    // Adopt anything in the engine that rules.json does not know about.
-                    for l in &listed {
-                        match l {
-                            Installed::Lockdown => lockdown = true,
-                            Installed::App(p) => {
-                                if !rules.contains(p) {
-                                    let name = crate::util::file_name_of(p);
-                                    rules.add(p, &name);
-                                }
-                            }
-                            Installed::Ip(t) => rules.add_ip(t, ""),
-                            Installed::DomainIp { domain, ip } => match rules.domain_mut(domain) {
-                                Some(d) => {
-                                    if !d.ips.contains(ip) {
-                                        d.ips.push(ip.clone());
-                                    }
-                                }
-                                None => rules.blocked_domains.push(DomainRule {
-                                    domain: domain.clone(),
-                                    ips: vec![ip.clone()],
-                                    hosts: false,
-                                }),
-                            },
-                        }
-                    }
-                    // Re-apply saved rules that are missing from the engine.
-                    for r in rules.blocked.clone() {
-                        let present = listed.iter().any(
-                            |l| matches!(l, Installed::App(p) if p.eq_ignore_ascii_case(&r.path)),
-                        );
-                        if !present {
-                            if let Err(e) = fw.block_app(&r.path) {
-                                log::warn!("could not re-apply block for {}: {e}", r.path);
-                            }
-                        }
-                    }
-                    for r in rules.blocked_ips.clone() {
-                        if !listed.contains(&Installed::Ip(r.target.clone())) {
-                            if let Err(e) = fw.block_ip(&r.target) {
-                                log::warn!("could not re-apply block for {}: {e}", r.target);
-                            }
-                        }
-                    }
-                    for d in rules.blocked_domains.clone() {
-                        for ip in &d.ips {
-                            let want = Installed::DomainIp {
-                                domain: d.domain.clone(),
-                                ip: ip.clone(),
-                            };
-                            if !listed.contains(&want) {
-                                if let Ok(a) = ip.parse::<IpAddr>() {
-                                    if let Err(e) = fw.block_domain_ip(&d.domain, a) {
-                                        log::warn!(
-                                            "could not re-apply block for {}: {e}",
-                                            d.domain
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if rules.lockdown && !lockdown && fw.set_lockdown(true).is_ok() {
-                        lockdown = true;
-                    }
-                    rules.lockdown = lockdown;
-                }
-                Err(e) => log::warn!("filter enumeration failed: {e}"),
-            }
-        }
-        rules.save();
-        {
-            let mut s = app.shared.lock();
-            s.blocked = rules
-                .blocked
-                .iter()
-                .map(|r| crate::util::app_key(&r.path))
-                .collect();
-            s.lockdown = rules.lockdown;
-            s.blocked_ips = rules
-                .blocked_ips
-                .iter()
-                .filter_map(|r| r.target.parse::<IpAddr>().ok())
-                .chain(
-                    rules
-                        .blocked_domains
-                        .iter()
-                        .flat_map(|d| d.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok())),
-                )
-                .collect();
-            s.blocked_domains = rules
-                .blocked_domains
-                .iter()
-                .map(|d| d.domain.clone())
-                .collect();
-        }
-        // Re-create saved speed limits (need admin; fail quietly otherwise).
-        if app.fw.is_some() {
-            app.shaper.reconcile(&rules.limits, rules.global_up_limit);
-            for l in &rules.limits {
-                if l.down_bytes_per_sec > 0 {
-                    app.throttle.set_app(&l.path, l.down_bytes_per_sec);
-                }
-            }
-            app.throttle.set_global(rules.global_down_limit);
-        }
-        app.global_limit_input = LimitInput::from_bytes(rules.global_up_limit);
-        app.global_down_input = LimitInput::from_bytes(rules.global_down_limit);
-        app.rules = rules;
+        app.seed_inputs();
         app
     }
 
-    fn open_limit_dialog(&mut self, targets: Vec<(String, String)>) {
-        let current = targets.first().and_then(|(p, _)| self.rules.limit_for(p));
-        self.limit_dialog = Some(LimitDialog::new(targets, current));
-    }
-
-    /// Keep the monitor's view of blocked addresses/domains in step with the rules.
-    fn sync_blocklists(&self) {
-        let mut s = self.shared.lock();
-        s.blocked_ips = self
-            .rules
-            .blocked_ips
-            .iter()
-            .filter_map(|r| r.target.parse::<IpAddr>().ok())
-            .chain(
-                self.rules
-                    .blocked_domains
-                    .iter()
-                    .flat_map(|d| d.ips.iter().filter_map(|i| i.parse::<IpAddr>().ok())),
-            )
-            .collect();
-        s.blocked_domains = self
-            .rules
-            .blocked_domains
-            .iter()
-            .map(|d| d.domain.clone())
-            .collect();
-    }
-
-    fn handle_outcome(&mut self, o: Outcome) {
-        match o {
-            Outcome::LimitSet {
-                path,
-                name,
-                up_bytes_per_sec,
-            } => {
-                self.rules.set_up_limit(&path, &name, up_bytes_per_sec);
-                self.rules.save();
-                self.notify(
-                    format!("Upload limit for {name}: {}", fmt_limit(up_bytes_per_sec)),
-                    false,
-                );
-            }
-            Outcome::LimitCleared { path } => {
-                self.rules.set_up_limit(&path, "", 0);
-                self.rules.save();
-                self.notify(
-                    format!(
-                        "Upload limit removed for {}",
-                        crate::util::file_name_of(&path)
-                    ),
-                    false,
-                );
-            }
-            Outcome::GlobalSet(b) => {
-                self.rules.global_up_limit = b;
-                self.rules.save();
-                match b {
-                    Some(b) => {
-                        self.notify(format!("PC-wide upload limit: {}", fmt_limit(b)), false)
-                    }
-                    None => self.notify("PC-wide upload limit removed", false),
-                }
-            }
-            Outcome::Reconciled | Outcome::AllRemoved => {}
-            Outcome::Error(e) => self.notify(e, true),
+    /// Fill the limit text boxes from the rules once they are known
+    /// (immediately in local mode, after the first snapshot with the service).
+    fn seed_inputs(&mut self) {
+        if self.inputs_seeded {
+            return;
         }
+        let (known, up, down, autostart) = {
+            let s = self.shared.lock();
+            let known = matches!(self.backend, Backend::Local(_)) || s.service_pid.is_some();
+            (known, s.rules.global_up_limit, s.rules.global_down_limit, s.rules.autostart)
+        };
+        if !known {
+            return;
+        }
+        self.global_limit_input = LimitInput::from_bytes(up);
+        self.global_down_input = LimitInput::from_bytes(down);
+        self.inputs_seeded = true;
+        // Keep the startup registration pointing at this executable.
+        if autostart {
+            let remote = self.is_remote();
+            std::thread::spawn(move || {
+                let r = if remote {
+                    crate::autostart::enable_user()
+                } else if crate::util::is_admin() {
+                    crate::autostart::enable()
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = r {
+                    log::warn!("autostart refresh failed: {e}");
+                }
+            });
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.backend, Backend::Remote)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+
+    fn open_limit_dialog(&mut self, rules: &Rules, targets: Vec<(String, String)>) {
+        let current = targets.first().and_then(|(p, _)| rules.limit_for(p));
+        self.limit_dialog = Some(LimitDialog::new(targets, current));
     }
 
     fn notify(&mut self, msg: impl Into<String>, is_err: bool) {
         self.status = Some((msg.into(), Instant::now(), is_err));
     }
 
-    fn fw_unavailable(&mut self) {
-        let e = format!("Firewall unavailable: {}", self.fw_error);
-        self.notify(e, true);
-    }
-
-    fn block_one(&mut self, path: &str, name: &str) -> Result<(), String> {
-        if path.is_empty() {
-            return Err(format!(
-                "{name} has no executable path and cannot be blocked."
-            ));
+    fn show(&mut self, notices: Vec<Notice>) {
+        for n in notices {
+            self.notify(n.msg, n.is_err);
         }
-        let fw = self
-            .fw
-            .as_ref()
-            .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
-        fw.block_app(path)?;
-        self.rules.add(path, name);
-        self.shared
-            .lock()
-            .blocked
-            .insert(crate::util::app_key(path));
-        Ok(())
     }
 
-    fn unblock_one(&mut self, path: &str) -> Result<(), String> {
-        let fw = self
-            .fw
-            .as_ref()
-            .ok_or_else(|| format!("Firewall unavailable: {}", self.fw_error))?;
-        fw.unblock_app(path)?;
-        self.rules.remove(path);
-        self.shared
-            .lock()
-            .blocked
-            .remove(&crate::util::app_key(path));
-        Ok(())
-    }
-
+    /// Carry out an action: window-only ones here, the rest in the engine
+    /// (in this process or in the service).
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Block(path, name) => match self.block_one(&path, &name) {
-                Ok(()) => {
-                    self.rules.save();
-                    self.notify(format!("Blocked {name}"), false);
-                }
-                Err(e) => self.notify(e, true),
-            },
-            Action::Unblock(path) => match self.unblock_one(&path) {
-                Ok(()) => {
-                    self.rules.save();
-                    let n = crate::util::file_name_of(&path);
-                    self.notify(format!("Unblocked {n}"), false);
-                }
-                Err(e) => self.notify(e, true),
-            },
-            Action::BlockMany(items) => {
-                let mut ok = 0;
-                let mut first_err = None;
-                for (path, name) in &items {
-                    match self.block_one(path, name) {
-                        Ok(()) => ok += 1,
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                self.rules.save();
-                match first_err {
-                    None => self.notify(format!("Blocked {ok} program(s)"), false),
-                    Some(e) => self.notify(format!("Blocked {ok} of {}: {e}", items.len()), true),
-                }
-            }
-            Action::UnblockMany(paths) => {
-                let mut ok = 0;
-                let mut first_err = None;
-                for path in &paths {
-                    match self.unblock_one(path) {
-                        Ok(()) => ok += 1,
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                self.rules.save();
-                match first_err {
-                    None => self.notify(format!("Allowed {ok} program(s)"), false),
-                    Some(e) => self.notify(format!("Allowed {ok} of {}: {e}", paths.len()), true),
-                }
-            }
-            Action::SetLimit(items, up, down) => {
-                let mut n = 0;
-                for (path, name) in items {
-                    if path.is_empty() {
-                        self.notify(
-                            format!("{name} has no executable path and cannot be limited."),
-                            true,
-                        );
-                        continue;
-                    }
-                    let (cur_up, cur_down) = self.rules.limit_for(&path).unwrap_or((0, 0));
-                    if up != cur_up {
-                        if up == 0 {
-                            self.shaper.clear_limit(&path);
-                        } else {
-                            self.shaper.set_limit(&path, &name, up);
-                        }
-                    }
-                    if down != cur_down {
-                        self.throttle.set_app(&path, down);
-                        self.rules.set_down_limit(&path, &name, down);
-                    }
-                    n += 1;
-                }
-                self.rules.save();
-                if n > 0 {
-                    let what = if up == 0 && down == 0 {
-                        "Removing limits".to_string()
-                    } else {
-                        format!("Applying {} to", fmt_limits(up, down))
-                    };
-                    self.notify(format!("{what} {n} program(s)"), false);
-                }
-            }
-            Action::ClearLimit(path) => {
-                let (cur_up, cur_down) = self.rules.limit_for(&path).unwrap_or((0, 0));
-                if cur_up > 0 {
-                    self.shaper.clear_limit(&path);
-                }
-                if cur_down > 0 {
-                    self.throttle.set_app(&path, 0);
-                    self.rules.set_down_limit(&path, "", 0);
-                    self.rules.save();
-                }
-                self.notify("Removing speed limit…", false);
-            }
-            Action::SetGlobalLimit(b) => {
-                if b == Some(0) {
-                    self.notify(
-                        "Enter a limit above zero (or remove the limit instead).",
-                        true,
-                    );
-                    return;
-                }
-                self.shaper.set_global(b);
-                self.notify("Applying PC-wide upload limit…", false);
-            }
-            Action::SetGlobalDownLimit(b) => {
-                if b == Some(0) {
-                    self.notify(
-                        "Enter a limit above zero (or remove the limit instead).",
-                        true,
-                    );
-                    return;
-                }
-                self.throttle.set_global(b);
-                self.rules.global_down_limit = b;
-                self.rules.save();
-                match b {
-                    Some(b) => {
-                        self.notify(format!("PC-wide download limit: {}", fmt_limit(b)), false)
-                    }
-                    None => self.notify("PC-wide download limit removed", false),
-                }
-            }
-            Action::BlockTyped(text) => {
-                let text = text.trim().to_string();
-                if let Some(t) = Target::parse(&text) {
-                    self.apply(Action::BlockIp(t.canonical(), String::new()));
-                } else if let Some(d) = crate::domains::normalise(&text) {
-                    self.apply(Action::BlockDomain(d));
-                } else if !text.is_empty() {
-                    self.notify(
-                        format!("'{text}' is not an IP address, a CIDR range or a domain name."),
-                        true,
-                    );
-                }
-            }
-            Action::BlockIp(target, note) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                if self.rules.has_ip(&target) {
-                    self.notify(format!("{target} is already blocked."), false);
-                    return;
-                }
-                match fw.block_ip(&target) {
-                    Ok(()) => {
-                        self.rules.add_ip(&target, &note);
-                        self.rules.save();
-                        self.sync_blocklists();
-                        self.notify(format!("Blocked {target}"), false);
-                    }
-                    Err(e) => self.notify(e, true),
-                }
-            }
-            Action::UnblockIp(target) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                match fw.unblock_ip(&target) {
-                    Ok(()) => {
-                        self.rules.remove_ip(&target);
-                        self.rules.save();
-                        self.sync_blocklists();
-                        self.notify(format!("Unblocked {target}"), false);
-                    }
-                    Err(e) => self.notify(e, true),
-                }
-            }
-            Action::BlockDomain(domain) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                if self.rules.has_domain(&domain) {
-                    self.notify(format!("{domain} is already blocked."), false);
-                    return;
-                }
-                let ips = crate::domains::resolve(&domain);
-                let mut blocked: Vec<String> = Vec::new();
-                let mut first_err: Option<String> = None;
-                for ip in &ips {
-                    match fw.block_domain_ip(&domain, *ip) {
-                        Ok(()) => blocked.push(ip.to_string()),
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                let hosts = match crate::domains::hosts_add(&domain) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        log::warn!("hosts file: {e}");
-                        first_err.get_or_insert(format!("hosts file not updated ({e})"));
-                        false
-                    }
-                };
-                let n = blocked.len();
-                self.rules.blocked_domains.push(DomainRule {
-                    domain: domain.clone(),
-                    ips: blocked,
-                    hosts,
-                });
-                self.rules.save();
-                self.sync_blocklists();
-                match first_err {
-                    None => self.notify(
-                        format!(
-                            "Blocked {domain}: {n} address(es) now, more as they are resolved."
-                        ),
-                        false,
-                    ),
-                    Some(e) => self.notify(
-                        format!("Blocked {domain} ({n} addresses) with a problem: {e}"),
-                        true,
-                    ),
-                }
-            }
-            Action::UnblockDomain(domain) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                let mut first_err: Option<String> = None;
-                if let Some(d) = self.rules.domain_mut(&domain) {
-                    for ip in d.ips.clone() {
-                        if let Err(e) = fw.unblock_domain_ip(&domain, &ip) {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                if let Err(e) = crate::domains::hosts_remove(&domain) {
-                    first_err.get_or_insert(e);
-                }
-                self.rules.remove_domain(&domain);
-                self.rules.save();
-                self.sync_blocklists();
-                match first_err {
-                    None => self.notify(format!("Unblocked {domain}"), false),
-                    Some(e) => self.notify(format!("Unblocked {domain} with a problem: {e}"), true),
-                }
-            }
-            Action::DomainHit(domain, ip) => {
-                let Some(fw) = &self.fw else {
-                    return;
-                };
-                if fw.block_domain_ip(&domain, ip).is_ok() {
-                    if let Some(d) = self.rules.domain_mut(&domain) {
-                        let s = ip.to_string();
-                        if !d.ips.contains(&s) {
-                            d.ips.push(s);
-                        }
-                    }
-                    self.rules.save();
-                    self.sync_blocklists();
-                }
-            }
-            Action::Lockdown(on) => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                match fw.set_lockdown(on) {
-                    Ok(()) => {
-                        self.rules.lockdown = on;
-                        self.rules.save();
-                        self.shared.lock().lockdown = on;
-                        if on {
-                            self.notify(
-                                "Lockdown enabled: all new outbound connections are blocked.",
-                                true,
-                            );
-                        } else {
-                            self.notify("Lockdown disabled.", false);
-                        }
-                    }
-                    Err(e) => self.notify(e, true),
-                }
-            }
-            Action::RemoveAll => {
-                let Some(fw) = &self.fw else {
-                    self.fw_unavailable();
-                    return;
-                };
-                self.shaper.remove_all();
-                self.throttle.clear_all();
-                for d in &self.rules.blocked_domains {
-                    let _ = crate::domains::hosts_remove(&d.domain);
-                }
-                match fw.remove_all() {
-                    Ok(()) => {
-                        self.rules = Rules::default();
-                        self.rules.save();
-                        {
-                            let mut s = self.shared.lock();
-                            s.blocked.clear();
-                            s.lockdown = false;
-                            s.blocked_ips.clear();
-                            s.blocked_domains.clear();
-                            s.domain_hits.clear();
-                        }
-                        self.notify("All Reeper firewall rules removed.", false);
-                    }
-                    Err(e) => self.notify(e, true),
-                }
-            }
-            Action::SetAutostart(on) => {
-                let r = if on {
-                    crate::autostart::enable()
-                } else {
-                    crate::autostart::disable()
-                };
-                match r {
-                    Ok(()) => {
-                        self.rules.autostart = on;
-                        if on && !self.rules.keep_running {
-                            self.rules.keep_running = true;
-                        }
-                        self.rules.save();
-                        self.notify(
-                            if on {
-                                "Reeper will start at sign-in."
-                            } else {
-                                "Reeper will no longer start at sign-in."
-                            },
-                            false,
-                        );
-                    }
-                    Err(e) => self.notify(format!("Startup setting failed: {e}"), true),
-                }
-            }
-            Action::SetKeepRunning(on) => {
-                self.rules.keep_running = on;
-                self.rules.save();
-            }
             Action::Quit => {
                 self.quitting = true;
+                return;
             }
             Action::PickAndBlock => {
                 let picked = rfd::FileDialog::new()
@@ -891,8 +353,117 @@ impl App {
                     let name = crate::util::file_name_of(&path);
                     self.apply(Action::Block(path, name));
                 }
+                return;
             }
+            Action::InstallService => {
+                #[cfg(windows)]
+                self.service_change(true);
+                return;
+            }
+            Action::UninstallService => {
+                #[cfg(windows)]
+                self.service_change(false);
+                return;
+            }
+            Action::SetAutostart(on) => {
+                // Register with the OS first; the engine then records the setting.
+                let r = if self.is_remote() {
+                    if on {
+                        crate::autostart::enable_user()
+                    } else {
+                        crate::autostart::disable_user()
+                    }
+                } else if on {
+                    crate::autostart::enable()
+                } else {
+                    crate::autostart::disable()
+                };
+                match r {
+                    Ok(()) => self.notify(
+                        if on {
+                            "Reeper will open at sign-in."
+                        } else {
+                            "Reeper will no longer open at sign-in."
+                        },
+                        false,
+                    ),
+                    Err(e) => {
+                        self.notify(format!("Startup setting failed: {e}"), true);
+                        return;
+                    }
+                }
+            }
+            _ => {}
         }
+        let notices = match &mut self.backend {
+            Backend::Local(engine) => engine.apply(action),
+            #[cfg(windows)]
+            Backend::Remote => match crate::ipc::apply(action) {
+                Ok(n) => n,
+                Err(e) => vec![Notice {
+                    msg: e,
+                    is_err: true,
+                }],
+            },
+        };
+        self.show(notices);
+    }
+
+    #[cfg(windows)]
+    fn service_status_cached(&mut self) -> crate::service::Status {
+        let stale = self
+            .service_status
+            .as_ref()
+            .map_or(true, |(_, at)| at.elapsed() > Duration::from_secs(5));
+        if stale {
+            self.service_status = Some((crate::service::status(), Instant::now()));
+        }
+        self.service_status.as_ref().unwrap().0.clone()
+    }
+
+    /// Install or remove the background service through an elevated helper
+    /// process, then relaunch this window so it runs in the matching mode.
+    #[cfg(windows)]
+    fn service_change(&mut self, install: bool) {
+        if install && matches!(self.backend, Backend::Local(_)) {
+            // Free the traffic-capture session so the service can take it.
+            crate::monitor::stop();
+        }
+        let arg = if install {
+            "--install-service"
+        } else {
+            "--uninstall-service"
+        };
+        let _ = std::fs::remove_file(crate::store::data_file("service-error.txt"));
+        match crate::util::run_elevated_wait(&[arg]) {
+            Ok(0) => {
+                self.service_status = None;
+                self.restart = true;
+            }
+            Ok(code) => {
+                let detail = std::fs::read_to_string(crate::store::data_file("service-error.txt"))
+                    .unwrap_or_default();
+                self.notify(
+                    format!(
+                        "Service change failed (code {code}). {}",
+                        detail.trim()
+                    ),
+                    true,
+                );
+            }
+            Err(e) => self.notify(format!("Service change cancelled: {e}"), true),
+        }
+    }
+
+    /// Start a fresh window and close this one (after a service change).
+    fn relaunch(&mut self) {
+        crate::single::release();
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::util::hidden_command(&exe.to_string_lossy())
+                .args(["--tab", "rules"])
+                .spawn();
+        }
+        self.quitting = true;
     }
 }
 
@@ -900,18 +471,35 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(1000));
         let mut actions: Vec<Action> = Vec::new();
-        for o in self.shaper.poll() {
-            self.handle_outcome(o);
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Local(engine) = &mut self.backend {
+            let notices = engine.tick();
+            self.show(notices);
         }
-        // Addresses the monitor saw resolved for blocked domains, and the limiter's state.
-        let hits: Vec<(String, IpAddr)> = {
+        self.want_usage
+            .store(self.tab == Tab::Usage, Ordering::Relaxed);
+        self.seed_inputs();
+        // Messages the service produced on its own (limit results and the like).
+        let fresh: Vec<Notice> = {
             let mut s = self.shared.lock();
-            s.throttled = self.throttle.active().into_iter().collect();
-            std::mem::take(&mut s.domain_hits)
+            self.keep_running = s.rules.keep_running;
+            let v: Vec<Notice> = s
+                .notices
+                .iter()
+                .filter(|n| n.seq > self.last_notice_seq)
+                .map(|n| Notice {
+                    msg: n.msg.clone(),
+                    is_err: n.is_err,
+                })
+                .collect();
+            self.last_notice_seq = self.last_notice_seq.max(s.notice_seq);
+            // In local mode the ring is unused; keep it empty.
+            if matches!(self.backend, Backend::Local(_)) {
+                s.notices.clear();
+            }
+            v
         };
-        for (d, ip) in hits {
-            self.apply(Action::DomainHit(d, ip));
-        }
+        self.show(fresh);
 
         let shared = self.shared.clone();
         {
@@ -956,11 +544,8 @@ impl eframe::App for App {
 
             egui::Panel::bottom("bottom").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if s.is_admin {
-                        ui.label(RichText::new(crate::util::text::ADMIN).color(C_OK));
-                    } else {
-                        ui.label(RichText::new(crate::util::text::NOT_ELEVATED).color(C_BAD));
-                    }
+                    let (txt, col, hover) = self.mode_label(&s);
+                    ui.label(RichText::new(txt).color(col)).on_hover_text(hover);
                     ui.separator();
                     match s.etw_status {
                         EtwStatus::Starting => {
@@ -981,14 +566,14 @@ impl eframe::App for App {
                         }
                     }
                     ui.separator();
-                    if self.fw.is_some() {
+                    if s.fw_ok {
                         ui.label(
                             RichText::new(format!("Firewall: ready, {} blocked", s.blocked.len()))
                                 .color(C_OK),
                         );
                     } else {
                         ui.label(RichText::new("Firewall: unavailable").color(C_BAD))
-                            .on_hover_text(&self.fw_error);
+                            .on_hover_text(&s.fw_error);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some((msg, at, is_err)) = &self.status {
@@ -1000,11 +585,11 @@ impl eframe::App for App {
                                 }));
                             }
                         }
-                        if self.shaper.pending() > 0 {
+                        if s.shaper_pending > 0 {
                             ui.spinner();
                             ui.label(RichText::new("applying speed limit…").color(C_WARN));
                         }
-                        if let Some(e) = self.throttle.error() {
+                        if let Some(e) = &s.throttle_error {
                             ui.label(RichText::new("download limiter error").color(C_BAD))
                                 .on_hover_text(e);
                         }
@@ -1025,6 +610,9 @@ impl eframe::App for App {
         for a in actions {
             self.apply(a);
         }
+        if std::mem::take(&mut self.restart) {
+            self.relaunch();
+        }
 
         // Window management: raise on a second launch, minimize instead of
         // closing while "keep running" is on, close for real after Quit.
@@ -1038,15 +626,46 @@ impl eframe::App for App {
         }
         if self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.rules.keep_running && ctx.input(|i| i.viewport().close_requested()) {
+        } else if self.keep_running && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shared.lock().usage.save();
-        crate::monitor::stop();
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Local(engine) = &mut self.backend {
+            engine.shutdown();
+            crate::monitor::stop();
+        }
+    }
+}
+
+impl App {
+    /// Status-bar text for how this window is doing its work.
+    fn mode_label(&self, s: &State) -> (String, Color32, String) {
+        match &self.backend {
+            Backend::Local(_) if s.is_admin => (
+                crate::util::text::ADMIN.to_string(),
+                C_OK,
+                "Rules and limits are enforced by this window; install the background service to keep them enforced when it is closed.".to_string(),
+            ),
+            Backend::Local(_) => (
+                crate::util::text::NOT_ELEVATED.to_string(),
+                C_BAD,
+                String::new(),
+            ),
+            #[cfg(windows)]
+            Backend::Remote => match (&s.service_error, s.service_pid) {
+                (Some(e), _) => ("Service: not reachable".to_string(), C_BAD, e.clone()),
+                (None, Some(pid)) => (
+                    format!("Service: running (pid {pid})"),
+                    C_OK,
+                    "The Reeper background service enforces rules from boot, whether or not this window is open.".to_string(),
+                ),
+                (None, None) => ("Service: connecting…".to_string(), C_WARN, String::new()),
+            },
+        }
     }
 }
 
@@ -1196,7 +815,7 @@ impl App {
             .filter(|a| q.is_empty() || a.name.to_lowercase().contains(&q) || a.key.contains(&q))
             .collect();
         let sort = self.apps_sort;
-        let rules = &self.rules;
+        let rules = &s.rules;
         let limit_of = |a: &AppInfo| rules.limit_for(&a.path).map(|(u, d)| u + d).unwrap_or(0);
         // Columns: 0 tick, 1 App, 2 Status, 3 Speed limit, 4 Down/s, 5 Up/s,
         // 6 Recv today, 7 Sent today, 8 Session, 9 Conns, 10 Path.
@@ -1386,7 +1005,7 @@ impl App {
                 .on_hover_text("Cap how fast the ticked programs may send or receive data")
                 .clicked()
             {
-                self.open_limit_dialog(targets.clone());
+                self.open_limit_dialog(&s.rules, targets.clone());
             }
             if ui.add_enabled(n > 0, egui::Button::new("Clear selection")).clicked() {
                 self.checked.clear();
@@ -1406,7 +1025,7 @@ impl App {
         let mut toggled: Vec<String> = Vec::new();
         let mut open_limit: Option<(String, String)> = None;
         let checked = &self.checked;
-        let rules = &self.rules;
+        let rules = &s.rules;
         let sort = &mut self.apps_sort;
         ui.push_id("apps_table", |ui| {
             TableBuilder::new(ui)
@@ -1563,7 +1182,7 @@ impl App {
             }
         }
         if let Some((path, name)) = open_limit {
-            self.open_limit_dialog(vec![(path, name)]);
+            self.open_limit_dialog(&s.rules, vec![(path, name)]);
         }
         if let Some(k) = clicked {
             self.selected_app = if selected.as_deref() == Some(k.as_str()) {
@@ -1572,7 +1191,7 @@ impl App {
                 Some(k)
             };
         }
-        self.limit_dialog_window(ui, actions);
+        self.limit_dialog_window(ui, s, actions);
 
         if let Some(key) = self.selected_app.clone() {
             if let Some(a) = s.apps.get(&key) {
@@ -1628,7 +1247,7 @@ impl App {
     }
 
     /// Pop-up for setting or removing speed limits on one or more programs.
-    fn limit_dialog_window(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn limit_dialog_window(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
         let Some(dlg) = self.limit_dialog.as_mut() else {
             return;
         };
@@ -1641,7 +1260,7 @@ impl App {
         let existing: Vec<String> = dlg
             .targets
             .iter()
-            .filter(|(p, _)| self.rules.limit_for(p).is_some())
+            .filter(|(p, _)| s.rules.limit_for(p).is_some())
             .map(|(p, _)| p.clone())
             .collect();
         egui::Window::new(title)
@@ -1808,7 +1427,7 @@ impl App {
                 3 => a.1.local.cmp(&b.1.local),
                 4 => a.1.remote.cmp(&b.1.remote),
                 5 => a.3.to_lowercase().cmp(&b.3.to_lowercase()),
-                _ => a.1.state.cmp(b.1.state),
+                _ => a.1.state.cmp(&b.1.state),
             };
             sort.apply(ord)
                 .then_with(|| b.1.remote.is_some().cmp(&a.1.remote.is_some()))
@@ -1866,12 +1485,12 @@ impl App {
                         ui.label(host);
                     });
                     row.col(|ui| {
-                        let color = match c.state {
+                        let color = match c.state.as_str() {
                             "ESTABLISHED" => C_OK,
                             "LISTEN" | "UDP" => C_DIM,
                             _ => C_WARN,
                         };
-                        ui.label(RichText::new(c.state).color(color).small());
+                        ui.label(RichText::new(&c.state).color(color).small());
                     });
                 });
             });
@@ -2027,30 +1646,70 @@ impl App {
     }
 
     fn rules_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
-        if self.fw.is_none() {
+        if !s.fw_ok {
             ui.colored_label(
                 C_BAD,
-                format!("Firewall engine unavailable: {}", self.fw_error),
+                format!("Firewall engine unavailable: {}", s.fw_error),
             );
             ui.label(format!("Rules below are what was saved last time; they cannot be changed until Reeper runs as {}.", crate::util::text::ADMIN_LC));
             ui.add_space(6.0);
         }
 
+        #[cfg(windows)]
+        {
+            ui.label(RichText::new("Background service").strong());
+            let status = self.service_status_cached();
+            let installed = !matches!(status, crate::service::Status::NotInstalled);
+            ui.horizontal(|ui| {
+                let (txt, col) = match &status {
+                    crate::service::Status::Running(_) => {
+                        (format!("Service {}", status.label()), C_OK)
+                    }
+                    crate::service::Status::NotInstalled => {
+                        ("Service not installed".to_string(), C_WARN)
+                    }
+                    other => (format!("Service {}", other.label()), C_WARN),
+                };
+                ui.label(RichText::new(txt).color(col));
+                ui.separator();
+                if installed {
+                    if ui
+                        .button("Remove service")
+                        .on_hover_text("Stop and unregister the background service (asks for administrator rights)")
+                        .clicked()
+                    {
+                        actions.push(Action::UninstallService);
+                    }
+                } else if ui
+                    .button("Install service")
+                    .on_hover_text("Register Reeper as a Windows service that starts at boot (asks for administrator rights once)")
+                    .clicked()
+                {
+                    actions.push(Action::InstallService);
+                }
+            });
+            ui.label(
+                RichText::new(crate::util::text::SERVICE_NOTE)
+                    .color(C_DIM)
+                    .small(),
+            );
+            ui.add_space(6.0);
+        }
+
         ui.label(RichText::new("Startup").strong());
         ui.horizontal(|ui| {
-            let mut a = self.rules.autostart;
-            if ui
-                .checkbox(
-                    &mut a,
-                    "Start Reeper when I sign in, with full rights and no prompt",
-                )
-                .changed()
-            {
+            let mut a = s.rules.autostart;
+            let label = if self.is_remote() {
+                "Open the Reeper window when I sign in"
+            } else {
+                "Start Reeper when I sign in, with full rights and no prompt"
+            };
+            if ui.checkbox(&mut a, label).changed() {
                 actions.push(Action::SetAutostart(a));
             }
         });
         ui.horizontal(|ui| {
-            let mut k = self.rules.keep_running;
+            let mut k = s.rules.keep_running;
             if ui
                 .checkbox(
                     &mut k,
@@ -2143,12 +1802,12 @@ impl App {
         }
 
         ui.add_space(8.0);
-        let blocked = self.rules.blocked.clone();
-        let limits = self.rules.limits.clone();
-        let global = self.rules.global_up_limit;
-        let global_down = self.rules.global_down_limit;
-        let blocked_ips = self.rules.blocked_ips.clone();
-        let blocked_domains = self.rules.blocked_domains.clone();
+        let blocked = s.rules.blocked.clone();
+        let limits = s.rules.limits.clone();
+        let global = s.rules.global_up_limit;
+        let global_down = s.rules.global_down_limit;
+        let blocked_ips = s.rules.blocked_ips.clone();
+        let blocked_domains = s.rules.blocked_domains.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(
                 RichText::new(format!(
@@ -2339,7 +1998,7 @@ impl App {
                 });
             }
         });
-        self.limit_dialog_window(ui, actions);
+        self.limit_dialog_window(ui, s, actions);
     }
 
     fn usage_tab(&mut self, ui: &mut Ui, s: &State) {

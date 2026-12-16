@@ -41,6 +41,12 @@ features = [
     "Win32_Security_Authentication_Identity",
     "Win32_UI_Shell",
     "Win32_System_SystemInformation",
+    "Win32_System_Services",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_Security_Authorization",
 ]
 
 [profile.release]

@@ -109,7 +109,7 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                 proto: if c.tcp { Proto::Tcp } else { Proto::Udp },
                 local: c.local,
                 remote: c.remote,
-                state: c.state,
+                state: c.state.to_string(),
             });
         }
 
