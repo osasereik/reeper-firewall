@@ -31,6 +31,38 @@ pub enum Installed {
     },
 }
 
+/// A connection the firewall refused. Windows reads these from the
+/// filtering engine's event log (every product's drops, flagged `ours` when
+/// one of Reeper's filters did it); Linux records its own queue verdicts.
+#[derive(Clone, Debug)]
+pub struct Dropped {
+    /// Executable path, "" when unknown.
+    pub path: String,
+    pub remote: Option<std::net::SocketAddr>,
+    pub local_port: u16,
+    /// IP protocol number (6 TCP, 17 UDP).
+    pub proto: u8,
+    pub inbound: bool,
+    pub ours: bool,
+}
+
+#[cfg(target_os = "linux")]
+static DROPS: parking_lot::Mutex<Vec<Dropped>> = parking_lot::Mutex::new(Vec::new());
+
+/// Linux queue threads call this for every packet they drop.
+#[cfg(target_os = "linux")]
+pub fn note_drop(d: Dropped) {
+    let mut v = DROPS.lock();
+    if v.len() < 1000 {
+        v.push(d);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn take_drops() -> Vec<Dropped> {
+    std::mem::take(&mut *DROPS.lock())
+}
+
 /// A remote-address target: single IP or CIDR range.
 #[derive(Clone, Debug)]
 pub struct Target {

@@ -103,6 +103,161 @@ pub fn data_file(name: &str) -> PathBuf {
 pub struct Rule {
     pub path: String,
     pub name: String,
+    /// Why it is blocked: "" = by hand; "ask" = held until the user decides;
+    /// "session" = until Reeper restarts; "profile:<name>" or
+    /// "schedule:<name>" = applied automatically while that is active.
+    #[serde(default)]
+    pub source: String,
+}
+
+impl Rule {
+    pub fn new(path: &str, name: &str) -> Rule {
+        Rule {
+            path: path.to_string(),
+            name: name.to_string(),
+            source: String::new(),
+        }
+    }
+
+    /// Set by a profile or schedule rather than by hand.
+    pub fn is_dynamic(&self) -> bool {
+        self.source.starts_with("profile:") || self.source.starts_with("schedule:")
+    }
+
+    /// Goes away when Reeper restarts (block-once and held programs).
+    pub fn is_temporary(&self) -> bool {
+        self.source == "ask" || self.source == "session"
+    }
+}
+
+/// A program the user has allowed (or that Reeper adopted as already in use).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct KnownApp {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub first_seen: String,
+}
+
+/// Rules that apply only on certain networks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Profile {
+    pub name: String,
+    /// Network names (Wi-Fi SSID or adapter name) this profile is for; "*"
+    /// matches any network. Empty: only chosen by hand.
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub lockdown: bool,
+    /// Programs blocked while the profile is active: (path, name).
+    #[serde(default)]
+    pub block: Vec<(String, String)>,
+    /// PC-wide caps that replace the normal ones while active (bytes/s).
+    #[serde(default)]
+    pub up_limit: Option<u64>,
+    #[serde(default)]
+    pub down_limit: Option<u64>,
+    /// Daily data cap in bytes while active (metered connections).
+    #[serde(default)]
+    pub daily_cap: Option<u64>,
+}
+
+impl Profile {
+    /// Does this profile apply on `network`? Names compare case-insensitively.
+    pub fn matches(&self, network: &str) -> bool {
+        if network.is_empty() {
+            return false;
+        }
+        self.networks.iter().any(|n| {
+            let n = n.trim();
+            n == "*" || n.eq_ignore_ascii_case(network.trim())
+        })
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A time window on chosen days during which programs are blocked.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Schedule {
+    pub name: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Monday first.
+    #[serde(default)]
+    pub days: [bool; 7],
+    /// Minutes since midnight. `end <= start` runs past midnight.
+    #[serde(default)]
+    pub start: u16,
+    #[serde(default)]
+    pub end: u16,
+    #[serde(default)]
+    pub lockdown: bool,
+    #[serde(default)]
+    pub block: Vec<(String, String)>,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Schedule {
+            name: String::new(),
+            enabled: true,
+            days: [true, true, true, true, true, false, false],
+            start: 9 * 60,
+            end: 17 * 60,
+            lockdown: false,
+            block: Vec::new(),
+        }
+    }
+}
+
+/// A subscribed domain block list (ads, trackers, malware).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Blocklist {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Write its domains to the hosts file (otherwise only counted).
+    #[serde(default = "yes")]
+    pub hosts: bool,
+    /// Unix time of the last successful download, 0 = never.
+    #[serde(default)]
+    pub fetched: u64,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Which events become alerts.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlertPrefs {
+    /// A program connects for the first time.
+    #[serde(default = "yes")]
+    pub new_app: bool,
+    /// A blocked program keeps trying.
+    #[serde(default = "yes")]
+    pub blocked: bool,
+    /// Someone tried to connect in and was dropped.
+    #[serde(default)]
+    pub inbound: bool,
+    /// A data cap was reached.
+    #[serde(default = "yes")]
+    pub cap: bool,
+}
+
+impl Default for AlertPrefs {
+    fn default() -> Self {
+        AlertPrefs {
+            new_app: true,
+            blocked: true,
+            inbound: false,
+            cap: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -137,7 +292,7 @@ pub struct DomainRule {
     pub hosts: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Rules {
     #[serde(default)]
     pub blocked: Vec<Rule>,
@@ -161,6 +316,53 @@ pub struct Rules {
     /// Closing the window minimizes it instead of quitting.
     #[serde(default)]
     pub keep_running: bool,
+    /// Hold programs never seen before until the user decides.
+    #[serde(default)]
+    pub ask_mode: bool,
+    /// Ask about programs that ship with the operating system too.
+    #[serde(default)]
+    pub ask_system: bool,
+    /// Programs allowed to connect (decided by the user or adopted).
+    #[serde(default)]
+    pub known: Vec<KnownApp>,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    /// Profile picked by hand; `None` = choose by network.
+    #[serde(default)]
+    pub profile_override: Option<String>,
+    #[serde(default)]
+    pub schedules: Vec<Schedule>,
+    #[serde(default)]
+    pub blocklists: Vec<Blocklist>,
+    /// Most list domains written to the hosts file.
+    #[serde(default = "default_hosts_cap")]
+    pub hosts_cap: usize,
+    #[serde(default)]
+    pub alerts: AlertPrefs,
+    /// Data caps in bytes.
+    #[serde(default)]
+    pub daily_cap: Option<u64>,
+    #[serde(default)]
+    pub monthly_cap: Option<u64>,
+    /// Turn lockdown on when a cap is reached.
+    #[serde(default)]
+    pub cap_lockdown: bool,
+    /// Only administrators may talk to the service.
+    #[serde(default)]
+    pub admin_only: bool,
+    /// Show the tray icon (Windows).
+    #[serde(default = "yes")]
+    pub tray: bool,
+}
+
+fn default_hosts_cap() -> usize {
+    60_000
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("empty rules")
+    }
 }
 
 impl Rules {
@@ -183,11 +385,84 @@ impl Rules {
     }
 
     pub fn add(&mut self, path: &str, name: &str) {
+        self.add_with(path, name, "");
+    }
+
+    pub fn add_with(&mut self, path: &str, name: &str, source: &str) {
         if !self.contains(path) {
-            self.blocked.push(Rule {
-                path: path.to_string(),
-                name: name.to_string(),
-            });
+            let mut r = Rule::new(path, name);
+            r.source = source.to_string();
+            self.blocked.push(r);
+        }
+    }
+
+    pub fn rule_mut(&mut self, path: &str) -> Option<&mut Rule> {
+        let p = path.to_lowercase();
+        self.blocked.iter_mut().find(|r| r.path.to_lowercase() == p)
+    }
+
+    pub fn source_of(&self, path: &str) -> Option<&str> {
+        let p = path.to_lowercase();
+        self.blocked
+            .iter()
+            .find(|r| r.path.to_lowercase() == p)
+            .map(|r| r.source.as_str())
+    }
+
+    pub fn is_known(&self, path: &str) -> bool {
+        let p = path.to_lowercase();
+        self.known.iter().any(|k| k.path.to_lowercase() == p)
+    }
+
+    pub fn add_known(&mut self, path: &str, name: &str) -> bool {
+        if path.is_empty() || self.is_known(path) {
+            return false;
+        }
+        self.known.push(KnownApp {
+            path: path.to_string(),
+            name: name.to_string(),
+            first_seen: crate::util::now_string(),
+        });
+        true
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        let p = path.to_lowercase();
+        self.known.retain(|k| k.path.to_lowercase() != p);
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    pub fn upsert_profile(&mut self, p: Profile) {
+        match self.profiles.iter_mut().find(|x| x.name == p.name) {
+            Some(x) => *x = p,
+            None => self.profiles.push(p),
+        }
+    }
+
+    pub fn upsert_schedule(&mut self, s: Schedule) {
+        match self.schedules.iter_mut().find(|x| x.name == s.name) {
+            Some(x) => *x = s,
+            None => self.schedules.push(s),
+        }
+    }
+
+    pub fn upsert_blocklist(&mut self, b: Blocklist) {
+        match self.blocklists.iter_mut().find(|x| x.name == b.name) {
+            Some(x) => {
+                // Keep what was downloaded unless the address changed.
+                if x.url != b.url {
+                    x.fetched = 0;
+                    x.count = 0;
+                    x.error.clear();
+                }
+                x.url = b.url;
+                x.enabled = b.enabled;
+                x.hosts = b.hosts;
+            }
+            None => self.blocklists.push(b),
         }
     }
 
@@ -296,11 +571,33 @@ pub struct DayTotals {
     pub apps: usize,
 }
 
+/// Bytes exchanged with one remote host.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct HostUsage {
+    pub down: u64,
+    pub up: u64,
+}
+
+/// One destination summed over a range of days.
+#[derive(Clone, Debug, Default)]
+pub struct RangeHostUsage {
+    pub host: String,
+    pub down: u64,
+    pub up: u64,
+    pub days: u32,
+}
+
+/// Hosts kept per day (the biggest ones; the rest are folded into "other").
+const HOSTS_PER_DAY: usize = 300;
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct UsageDb {
     /// day (YYYY-MM-DD) -> app key -> usage
     #[serde(default)]
     pub days: BTreeMap<String, BTreeMap<String, AppUsage>>,
+    /// day -> host name or address -> usage
+    #[serde(default)]
+    pub hosts: BTreeMap<String, BTreeMap<String, HostUsage>>,
 }
 
 impl UsageDb {
@@ -340,6 +637,63 @@ impl UsageDb {
         entry.down += down;
         entry.up += up;
         (entry.down, entry.up)
+    }
+
+    pub fn add_host(&mut self, day: &str, host: &str, down: u64, up: u64) {
+        let e = self
+            .hosts
+            .entry(day.to_string())
+            .or_default()
+            .entry(host.to_string())
+            .or_default();
+        e.down += down;
+        e.up += up;
+    }
+
+    /// Per-destination usage summed over the range, unsorted.
+    pub fn range_hosts(&self, from: &str, to: &str) -> Vec<RangeHostUsage> {
+        use std::ops::Bound::Included;
+        let (from, to) = if from <= to { (from, to) } else { (to, from) };
+        let mut acc: BTreeMap<&str, RangeHostUsage> = BTreeMap::new();
+        for (_, hosts) in self.hosts.range::<str, _>((Included(from), Included(to))) {
+            for (h, u) in hosts {
+                let e = acc.entry(h.as_str()).or_insert_with(|| RangeHostUsage {
+                    host: h.clone(),
+                    ..Default::default()
+                });
+                e.down += u.down;
+                e.up += u.up;
+                e.days += 1;
+            }
+        }
+        acc.into_values().collect()
+    }
+
+    /// Keep each day's host table small: the biggest entries stay, the rest
+    /// are summed into "(other)".
+    pub fn trim_hosts(&mut self) {
+        for m in self.hosts.values_mut() {
+            if m.len() <= HOSTS_PER_DAY {
+                continue;
+            }
+            let mut v: Vec<(String, HostUsage)> = std::mem::take(m).into_iter().collect();
+            v.sort_by_key(|(_, u)| std::cmp::Reverse(u.down + u.up));
+            let mut other = HostUsage::default();
+            for (i, (h, u)) in v.into_iter().enumerate() {
+                if i < HOSTS_PER_DAY {
+                    m.insert(h, u);
+                } else {
+                    other.down += u.down;
+                    other.up += u.up;
+                }
+            }
+            if let Some(o) = m.get_mut("(other)") {
+                o.down += other.down;
+                o.up += other.up;
+            } else if other.down + other.up > 0 {
+                m.insert("(other)".into(), other);
+            }
+        }
     }
 
     /// Earliest day with any data.
@@ -421,7 +775,41 @@ impl UsageDb {
                 break;
             }
         }
+        while self.hosts.len() > keep_days {
+            let first = self.hosts.keys().next().cloned();
+            if let Some(k) = first {
+                self.hosts.remove(&k);
+            } else {
+                break;
+            }
+        }
+        self.trim_hosts();
     }
+}
+
+/// Alert history on disk (the last few hundred).
+pub fn alerts_path() -> PathBuf {
+    data_dir().join("alerts.json")
+}
+
+pub fn load_alerts() -> std::collections::VecDeque<crate::state::Alert> {
+    std::fs::read_to_string(alerts_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_alerts(alerts: &std::collections::VecDeque<crate::state::Alert>) {
+    if let Ok(s) = serde_json::to_string(alerts) {
+        let _ = std::fs::write(alerts_path(), s);
+    }
+}
+
+/// Folder for downloaded block lists.
+pub fn lists_dir() -> PathBuf {
+    let d = data_dir().join("lists");
+    let _ = std::fs::create_dir_all(&d);
+    d
 }
 
 #[cfg(test)]
@@ -459,5 +847,40 @@ mod usage_tests {
         let ad = db.app_days("2026-12-13", "2026-12-16", "a");
         assert_eq!(ad.len(), 3);
         assert_eq!(ad[2], ("2026-12-16".to_string(), 40, 4));
+    }
+
+    #[test]
+    fn hosts_sum_and_trim() {
+        let mut db = UsageDb::default();
+        db.add_host("2026-12-14", "a.example", 10, 1);
+        db.add_host("2026-12-15", "a.example", 5, 5);
+        db.add_host("2026-12-15", "b.example", 1, 1);
+        let v = db.range_hosts("2026-12-14", "2026-12-15");
+        let a = v.iter().find(|h| h.host == "a.example").unwrap();
+        assert_eq!((a.down, a.up, a.days), (15, 6, 2));
+        for i in 0..(HOSTS_PER_DAY + 10) {
+            db.add_host("2026-12-16", &format!("h{i}"), (i as u64) + 1, 0);
+        }
+        db.trim_hosts();
+        let day = &db.hosts["2026-12-16"];
+        assert_eq!(day.len(), HOSTS_PER_DAY + 1);
+        assert!(day.contains_key("(other)"));
+        assert!(day.contains_key(&format!("h{}", HOSTS_PER_DAY + 9)));
+    }
+
+    #[test]
+    fn rules_defaults_and_known() {
+        let mut r = Rules::default();
+        assert!(r.tray);
+        assert_eq!(r.hosts_cap, 60_000);
+        assert!(r.alerts.new_app);
+        assert!(r.add_known("C:\\x.exe", "x.exe"));
+        assert!(!r.add_known("c:\\X.EXE", "x.exe"));
+        assert!(r.is_known("C:\\X.exe"));
+        r.forget("c:\\x.exe");
+        assert!(!r.is_known("C:\\x.exe"));
+        r.add_with("/p", "p", "ask");
+        assert_eq!(r.source_of("/p"), Some("ask"));
+        assert!(r.blocked[0].is_temporary());
     }
 }

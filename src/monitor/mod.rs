@@ -24,7 +24,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::state::{AppInfo, Conn, EtwStatus, ProcIdent, Proto, RemoteInfo, Shared};
+use crate::state::{AppInfo, Conn, EtwStatus, NewApp, ProcIdent, Proto, RemoteInfo, Shared};
 use crate::util::is_public_ip;
 
 /// What the capture backend reports.
@@ -62,6 +62,18 @@ pub fn start(shared: Shared) {
             .expect("spawn capture thread");
     }
 
+    {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("reeper-network".into())
+            .spawn(move || loop {
+                let name = crate::network::current();
+                shared.lock().network = name;
+                std::thread::sleep(Duration::from_secs(10));
+            })
+            .expect("spawn network thread");
+    }
+
     std::thread::Builder::new()
         .name("reeper-poll".into())
         .spawn(move || poll_loop(shared, rx))
@@ -77,6 +89,8 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
     let resolver = dns::start();
     let mut procs = procs::ProcCache::new(Duration::from_secs(60));
     let mut pending_dns: HashSet<IpAddr> = HashSet::new();
+    // Programs seen talking to a remote address at least once in this run.
+    let mut seen: HashSet<String> = HashSet::new();
     let mut last_tick = Instant::now();
     let mut last_flush = Instant::now();
     let tick = Duration::from_millis(1000);
@@ -97,11 +111,22 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
         let mut conns: Vec<Conn> = Vec::with_capacity(raw.len());
         let mut local_ips: HashSet<IpAddr> = HashSet::new();
         let mut pid_ident = HashMap::new();
+        let mut first_seen: Vec<(Arc<ProcIdent>, String)> = Vec::new();
         for c in &raw {
             let ident = procs.get(c.pid);
             pid_ident.insert(c.pid, ident.clone());
             if !c.local.ip().is_unspecified() {
                 local_ips.insert(c.local.ip());
+            }
+            if let Some(r) = c.remote {
+                if !r.ip().is_loopback()
+                    && !r.ip().is_unspecified()
+                    && !ident.path.is_empty()
+                    && ident.key != "system"
+                    && seen.insert(ident.key.clone())
+                {
+                    first_seen.push((ident.clone(), r.to_string()));
+                }
             }
             conns.push(Conn {
                 pid: c.pid,
@@ -157,6 +182,7 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
             s.events_seen += events.len() as u64;
 
             // Apply traffic events.
+            let mut host_acc: HashMap<String, (u64, u64)> = HashMap::new();
             for ev in events {
                 match ev {
                     NetEvent::Traffic {
@@ -183,6 +209,23 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                                 daddr
                             };
                         if !remote.is_loopback() && !remote.is_unspecified() {
+                            if outbound
+                                && !proc.path.is_empty()
+                                && proc.key != "system"
+                                && seen.insert(proc.key.clone())
+                            {
+                                first_seen.push((proc.clone(), remote.to_string()));
+                            }
+                            let host = match s.dns.get(&remote) {
+                                Some(h) => h.clone(),
+                                None => remote.to_string(),
+                            };
+                            let e = host_acc.entry(host).or_insert((0, 0));
+                            if outbound {
+                                e.1 += bytes;
+                            } else {
+                                e.0 += bytes;
+                            }
                             let r = s.remotes.entry(remote).or_insert_with(|| RemoteInfo {
                                 ip: remote,
                                 down: 0,
@@ -202,6 +245,12 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                         }
                     }
                     NetEvent::Dns { ip, name } => {
+                        if s.lists.matches(&name) {
+                            s.list_hits_total += 1;
+                            if s.list_hits.len() < 500 || s.list_hits.contains_key(&name) {
+                                *s.list_hits.entry(name.clone()).or_insert(0) += 1;
+                            }
+                        }
                         if let Some(d) = s
                             .blocked_domains
                             .iter()
@@ -218,6 +267,23 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                         s.dns.insert(ip, name);
                     }
                 }
+            }
+
+            // Programs reaching the network for the first time: the engine
+            // decides whether to ask, alert or just remember them.
+            for (ident, remote) in first_seen {
+                if s.known.contains(&ident.key)
+                    || s.blocked.contains(&ident.key)
+                    || s.new_apps.iter().any(|n| n.path.eq_ignore_ascii_case(&ident.path))
+                    || s.new_apps.len() >= 64
+                {
+                    continue;
+                }
+                s.new_apps.push(NewApp {
+                    path: ident.path.clone(),
+                    name: ident.name.clone(),
+                    remote,
+                });
             }
 
             // Attach PIDs / connection counts to apps.
@@ -268,6 +334,9 @@ fn poll_loop(shared: Shared, rx: Receiver<NetEvent>) {
                     a.today_down = td;
                     a.today_up = tu;
                 }
+            }
+            for (host, (d, u)) in host_acc {
+                s.usage.add_host(&today, &host, d, u);
             }
             s.total_down_rate = total_down;
             s.total_up_rate = total_up;

@@ -2,15 +2,17 @@
 //! Block rules are persistent filters so they survive reboots until removed;
 //! throttle filters live in a dynamic session and vanish with the process.
 
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr::{null, null_mut};
 
+use parking_lot::Mutex;
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
+use windows_sys::Win32::Foundation::{FILETIME, FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-use super::{Installed, Target};
+use super::{Dropped, Installed, Target};
 use crate::util::to_wide;
 
 // Fixed identifiers for this application's WFP objects.
@@ -28,13 +30,20 @@ const GLOBAL_THROTTLE_KEYS: [GUID; 2] = [
 /// `data1` of every generated filter key, so we can recognise our own filters.
 const APP_FILTER_TAG: u32 = 0x4859_4e46; // "HYNF": legacy tag, kept so existing filter keys stay stable
 
-const LAYERS: [(GUID, &str); 4] = [
+/// A program block covers new connections (the ALE layers) and, so that
+/// connections already open die too, the packets of existing flows (the
+/// transport layers).
+const LAYERS: [(GUID, &str); 8] = [
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "outbound IPv4"),
     (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "outbound IPv6"),
     (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "inbound IPv4"),
     (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "inbound IPv6"),
+    (FWPM_LAYER_OUTBOUND_TRANSPORT_V4, "existing outbound IPv4"),
+    (FWPM_LAYER_OUTBOUND_TRANSPORT_V6, "existing outbound IPv6"),
+    (FWPM_LAYER_INBOUND_TRANSPORT_V4, "existing inbound IPv4"),
+    (FWPM_LAYER_INBOUND_TRANSPORT_V6, "existing inbound IPv6"),
 ];
-/// Layer indices used in filter keys: 0..4 app blocks, 10/11 app throttles,
+/// Layer indices used in filter keys: 0..8 app blocks, 10/11 app throttles,
 /// 20..24 remote-address blocks.
 const THROTTLE_LAYER_BASE: usize = 10;
 const ADDR_LAYER_BASE: usize = 20;
@@ -82,9 +91,16 @@ fn err(what: &str, code: u32) -> String {
 
 pub struct Firewall {
     engine: HANDLE,
+    /// Where the next drop-event poll starts.
+    events_from: Mutex<FILETIME>,
+    /// filter id -> installed by Reeper?
+    filter_owner: Mutex<HashMap<u64, bool>>,
+    /// "\device\harddiskvolume3" -> "C:" for turning app ids into paths.
+    volumes: Mutex<(Vec<(String, String)>, std::time::Instant)>,
 }
 
 unsafe impl Send for Firewall {}
+unsafe impl Sync for Firewall {}
 
 impl Firewall {
     pub fn open() -> Result<Self, String> {
@@ -110,9 +126,30 @@ impl Firewall {
         if r != 0 {
             return Err(err("FwpmEngineOpen0", r));
         }
-        let fw = Firewall { engine };
+        let mut now = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+        let fw = Firewall {
+            engine,
+            events_from: Mutex::new(now),
+            filter_owner: Mutex::new(HashMap::new()),
+            volumes: Mutex::new((Vec::new(), std::time::Instant::now() - std::time::Duration::from_secs(3600))),
+        };
         fw.ensure_provider()?;
         fw.ensure_sublayer()?;
+        if flags == 0 {
+            // Ask the engine to keep a log of dropped connections (see `drops`).
+            let v = FWP_VALUE0 {
+                r#type: FWP_UINT32,
+                Anonymous: FWP_VALUE0_0 { uint32: 1 },
+            };
+            let r = unsafe { FwpmEngineSetOption0(engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &v) };
+            if r != 0 {
+                log::warn!("{}", err("FwpmEngineSetOption0(collect net events)", r));
+            }
+        }
         Ok(fw)
     }
 
@@ -552,6 +589,155 @@ impl Firewall {
             }
         }
         Ok(())
+    }
+}
+
+impl Firewall {
+    /// Was filter `id` installed by Reeper? Cached, since drop events repeat ids.
+    fn is_ours(&self, id: u64) -> bool {
+        if let Some(v) = self.filter_owner.lock().get(&id) {
+            return *v;
+        }
+        let mut f: *mut FWPM_FILTER0 = null_mut();
+        let r = unsafe { FwpmFilterGetById0(self.engine, id, &mut f) };
+        let ours = r == 0
+            && !f.is_null()
+            && unsafe {
+                let f = &*f;
+                !f.providerKey.is_null() && guid_eq(&*f.providerKey, &PROVIDER_KEY)
+            };
+        if !f.is_null() {
+            unsafe { FwpmFreeMemory0(&mut f as *mut _ as *mut *mut core::ffi::c_void) };
+        }
+        let mut cache = self.filter_owner.lock();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert(id, ours);
+        ours
+    }
+
+    /// Turn an app id ("\device\harddiskvolume3\dir\x.exe") into "C:\dir\x.exe".
+    fn dos_path(&self, device_path: &str) -> String {
+        let mut v = self.volumes.lock();
+        if v.1.elapsed() > std::time::Duration::from_secs(300) {
+            use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+            let mut map = Vec::new();
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:", letter as char);
+                let wdrive = to_wide(&drive);
+                let mut buf = vec![0u16; 512];
+                let n = unsafe { QueryDosDeviceW(wdrive.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+                if n > 0 {
+                    let s = String::from_utf16_lossy(&buf[..n as usize]);
+                    let target = s.split('\0').next().unwrap_or("").to_lowercase();
+                    if !target.is_empty() {
+                        map.push((target, drive));
+                    }
+                }
+            }
+            *v = (map, std::time::Instant::now());
+        }
+        let lower = device_path.to_lowercase();
+        for (dev, drive) in &v.0 {
+            if let Some(rest) = lower.strip_prefix(dev.as_str()) {
+                if rest.starts_with('\\') {
+                    return format!("{drive}{rest}");
+                }
+            }
+        }
+        device_path.to_string()
+    }
+
+    /// Connections dropped since the last call (by any filter; `ours` says
+    /// whether a Reeper rule did it). Needs the event log turned on in `open`.
+    pub fn drops(&self) -> Vec<Dropped> {
+        let mut out = Vec::new();
+        let mut now = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+        let start = *self.events_from.lock();
+        let tmpl = FWPM_NET_EVENT_ENUM_TEMPLATE0 {
+            startTime: start,
+            endTime: now,
+            numFilterConditions: 0,
+            filterCondition: null_mut(),
+        };
+        let mut eh: HANDLE = null_mut();
+        if unsafe { FwpmNetEventCreateEnumHandle0(self.engine, &tmpl, &mut eh) } != 0 {
+            return out;
+        }
+        loop {
+            let mut entries: *mut *mut FWPM_NET_EVENT1 = null_mut();
+            let mut n: u32 = 0;
+            let r = unsafe { FwpmNetEventEnum1(self.engine, eh, 256, &mut entries, &mut n) };
+            if r != 0 || n == 0 || entries.is_null() {
+                if !entries.is_null() {
+                    unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut core::ffi::c_void) };
+                }
+                break;
+            }
+            for i in 0..n as usize {
+                let ev = unsafe { &**entries.add(i) };
+                if ev.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP {
+                    continue;
+                }
+                let cd = unsafe { ev.Anonymous.classifyDrop };
+                if cd.is_null() {
+                    continue;
+                }
+                let cd = unsafe { &*cd };
+                let h = &ev.header;
+                if cd.isLoopback != 0 {
+                    continue;
+                }
+                let path = if h.flags & FWPM_NET_EVENT_FLAG_APP_ID_SET != 0 && !h.appId.data.is_null() {
+                    let bytes = unsafe { std::slice::from_raw_parts(h.appId.data, h.appId.size as usize) };
+                    let units: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|u| *u != 0)
+                        .collect();
+                    self.dos_path(&String::from_utf16_lossy(&units))
+                } else {
+                    String::new()
+                };
+                let v6 = h.flags & FWPM_NET_EVENT_FLAG_IP_VERSION_SET != 0 && h.ipVersion == FWP_IP_VERSION_V6;
+                let remote = if h.flags & FWPM_NET_EVENT_FLAG_REMOTE_ADDR_SET != 0 {
+                    let ip = if v6 {
+                        IpAddr::V6(Ipv6Addr::from(unsafe { h.Anonymous2.remoteAddrV6.byteArray16 }))
+                    } else {
+                        IpAddr::V4(Ipv4Addr::from(unsafe { h.Anonymous2.remoteAddrV4 }))
+                    };
+                    let port = if h.flags & FWPM_NET_EVENT_FLAG_REMOTE_PORT_SET != 0 { h.remotePort } else { 0 };
+                    Some(SocketAddr::new(ip, port))
+                } else {
+                    None
+                };
+                let local_port = if h.flags & FWPM_NET_EVENT_FLAG_LOCAL_PORT_SET != 0 { h.localPort } else { 0 };
+                let proto = if h.flags & FWPM_NET_EVENT_FLAG_IP_PROTOCOL_SET != 0 { h.ipProtocol } else { 0 };
+                out.push(Dropped {
+                    path,
+                    remote,
+                    local_port,
+                    proto,
+                    inbound: cd.msFwpDirection == FWP_DIRECTION_INBOUND as u32,
+                    ours: self.is_ours(cd.filterId),
+                });
+            }
+            unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut core::ffi::c_void) };
+        }
+        unsafe { FwpmNetEventDestroyEnumHandle0(self.engine, eh) };
+        // Next time start just after this poll (the template range is inclusive).
+        let mut next = now;
+        next.dwLowDateTime = next.dwLowDateTime.wrapping_add(1);
+        if next.dwLowDateTime == 0 {
+            next.dwHighDateTime += 1;
+        }
+        *self.events_from.lock() = next;
+        out
     }
 }
 

@@ -37,6 +37,119 @@ pub struct Notice {
     pub is_err: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlertKind {
+    /// A program connected for the first time.
+    NewApp,
+    /// A program is held until the user decides (Ask mode).
+    Pending,
+    /// A blocked program tried to connect.
+    Blocked,
+    /// Someone tried to connect in and was dropped.
+    Inbound,
+    /// A data cap was reached.
+    Cap,
+    /// Network / profile / schedule changes, list downloads, service notes.
+    Info,
+}
+
+impl AlertKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AlertKind::NewApp => "new program",
+            AlertKind::Pending => "waiting for you",
+            AlertKind::Blocked => "blocked",
+            AlertKind::Inbound => "inbound",
+            AlertKind::Cap => "data cap",
+            AlertKind::Info => "info",
+        }
+    }
+}
+
+/// Something worth telling the user about, kept in a log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Alert {
+    pub seq: u64,
+    pub time: String,
+    pub kind: AlertKind,
+    pub title: String,
+    pub body: String,
+    /// Program the alert is about, if any (for the Allow / Block buttons).
+    #[serde(default)]
+    pub path: String,
+}
+
+/// A program held by Ask mode until the user decides.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending {
+    pub path: String,
+    pub name: String,
+    /// First destination it tried, "host:port".
+    pub remote: String,
+    pub since: String,
+    pub attempts: u32,
+}
+
+/// The monitor saw a program reach the network for the first time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewApp {
+    pub path: String,
+    pub name: String,
+    pub remote: String,
+}
+
+/// A connection the firewall dropped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DropEvent {
+    pub time: String,
+    /// Program involved ("" when unknown, usual for unsolicited inbound).
+    pub path: String,
+    pub name: String,
+    pub remote: String,
+    pub local_port: u16,
+    pub proto: String,
+    pub inbound: bool,
+    /// Dropped by a Reeper rule (otherwise by Windows Firewall or another product).
+    pub ours: bool,
+}
+
+/// Data-cap progress for the status bar and the Settings tab.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CapStatus {
+    pub daily_used: u64,
+    pub daily_cap: Option<u64>,
+    pub monthly_used: u64,
+    pub monthly_cap: Option<u64>,
+    /// Which cap is currently exceeded, if any.
+    pub hit: Option<String>,
+}
+
+/// Domains from subscribed block lists, shared with the monitor thread.
+#[derive(Default)]
+pub struct ListSet {
+    pub exact: HashSet<String>,
+}
+
+impl ListSet {
+    /// `name` or one of its parent domains is on a list.
+    pub fn matches(&self, name: &str) -> bool {
+        if self.exact.is_empty() {
+            return false;
+        }
+        let n = name.to_lowercase();
+        let mut s = n.as_str();
+        loop {
+            if self.exact.contains(s) {
+                return true;
+            }
+            match s.find('.') {
+                Some(i) => s = &s[i + 1..],
+                None => return false,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Proto {
     Tcp,
@@ -189,8 +302,34 @@ pub struct State {
     pub service_pid: Option<u32>,
     /// Window side: why the last service call failed, if it did.
     #[serde(skip)]
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub service_error: Option<String>,
+
+    /// Why lockdown is on: "by hand", "profile X", "schedule Y", "data cap".
+    pub lockdown_source: String,
+    /// Name of the network we are on (Wi-Fi SSID or adapter), "" if unknown.
+    pub network: String,
+    /// Active profile name, "" if none.
+    pub profile: String,
+    pub schedules_active: Vec<String>,
+    /// Lower-cased paths of programs allowed to connect (saved + this session).
+    pub known: HashSet<String>,
+    /// Programs first seen by the monitor, waiting for the engine.
+    pub new_apps: Vec<NewApp>,
+    pub pending: Vec<Pending>,
+    pub alerts: VecDeque<Alert>,
+    pub alert_seq: u64,
+    /// Recent dropped connections (newest last) and the total count.
+    pub drops: VecDeque<DropEvent>,
+    pub drops_total: u64,
+    pub caps: CapStatus,
+    /// Domains on subscribed lists (not sent over the pipe: it is large).
+    #[serde(skip)]
+    pub lists: Arc<ListSet>,
+    /// Names the monitor saw resolved that are on a list, with counts.
+    pub list_hits: HashMap<String, u64>,
+    pub list_hits_total: u64,
+    /// Whether the engine still has the pipe open to everyone or only admins.
+    pub admin_only: bool,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -251,10 +390,50 @@ impl State {
             notice_seq: 0,
             service_pid: None,
             service_error: None,
+            lockdown_source: String::new(),
+            network: String::new(),
+            profile: String::new(),
+            schedules_active: Vec::new(),
+            known: HashSet::new(),
+            new_apps: Vec::new(),
+            pending: Vec::new(),
+            alerts: VecDeque::new(),
+            alert_seq: 0,
+            drops: VecDeque::new(),
+            drops_total: 0,
+            caps: CapStatus::default(),
+            lists: Arc::new(ListSet::default()),
+            list_hits: HashMap::new(),
+            list_hits_total: 0,
+            admin_only: false,
         }))
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Record an alert; returns its sequence number.
+    pub fn push_alert(&mut self, kind: AlertKind, title: String, body: String, path: String) -> u64 {
+        self.alert_seq += 1;
+        self.alerts.push_back(Alert {
+            seq: self.alert_seq,
+            time: crate::util::now_string(),
+            kind,
+            title,
+            body,
+            path,
+        });
+        while self.alerts.len() > 300 {
+            self.alerts.pop_front();
+        }
+        self.alert_seq
+    }
+
+    pub fn push_drop(&mut self, d: DropEvent) {
+        self.drops_total += 1;
+        self.drops.push_back(d);
+        while self.drops.len() > 200 {
+            self.drops.pop_front();
+        }
+    }
+
     pub fn push_notice(&mut self, msg: String, is_err: bool) {
         self.notice_seq += 1;
         self.notices.push_back(Notice {

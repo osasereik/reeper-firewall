@@ -111,6 +111,11 @@ impl Firewall {
         Ok(v)
     }
 
+    /// Connections refused since the last call.
+    pub fn drops(&self) -> Vec<super::Dropped> {
+        super::take_drops()
+    }
+
     pub fn remove_all(&self) -> Result<(), String> {
         let mut e = engine().lock();
         e.blocked_apps.clear();

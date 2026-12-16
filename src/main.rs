@@ -8,18 +8,21 @@ mod dates;
 mod domains;
 mod engine;
 mod firewall;
-#[cfg(windows)]
 mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
+mod lists;
 mod monitor;
-#[cfg(windows)]
+mod network;
+mod sched;
 mod service;
 mod shaper;
 mod single;
 mod state;
 mod store;
 mod throttle;
+#[cfg(windows)]
+mod tray;
 mod util;
 
 fn main() {
@@ -67,25 +70,22 @@ fn main() {
         }
     }
 
-    #[cfg(windows)]
-    {
-        if args.iter().any(|a| a == "--service") {
-            if let Err(e) = service::run() {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-            return;
+    if args.iter().any(|a| a == "--service") {
+        if let Err(e) = service::run() {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
-        if args.iter().any(|a| a == "--service-console") {
-            service::run_console();
-            return;
-        }
-        if args.iter().any(|a| a == "--install-service") {
-            finish(service::install());
-        }
-        if args.iter().any(|a| a == "--uninstall-service") {
-            finish(service::uninstall());
-        }
+        return;
+    }
+    if args.iter().any(|a| a == "--service-console") {
+        service::run_console();
+        return;
+    }
+    if args.iter().any(|a| a == "--install-service") {
+        finish(service::install());
+    }
+    if args.iter().any(|a| a == "--uninstall-service") {
+        finish(service::uninstall());
     }
 
     if args.iter().any(|a| a == "--snapshot") {
@@ -94,7 +94,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Reeper Firewall and Traffic Management\n  (no args)            launch the GUI (asks for {0} rights unless the service runs)\n  --no-elevate         launch without asking for {0} rights (view only)\n  --minimized          start with the window minimized (used by autostart)\n  --tab <name>         start on a tab: overview, apps, connections, destinations, rules, usage\n  --snapshot           print the current connection table and exit\n  --install-service    register and start the Windows background service ({0})\n  --uninstall-service  stop and remove the background service ({0})\n  --service            run as the background service (used by Windows)\n  --service-console    run the engine in this console instead (for testing)",
+            "Reeper Firewall and Traffic Management\n  (no args)            launch the GUI (asks for {0} rights unless the service runs)\n  --no-elevate         launch without asking for {0} rights (view only)\n  --minimized          start minimized / in the tray (used by autostart)\n  --tab <name>         start on a tab: overview, apps, connections, inbound, destinations, rules, automation, alerts, usage, settings\n  --snapshot           print the current connection table and exit\n  --install-service    register and start the background service ({0})\n  --uninstall-service  stop and remove the background service ({0})\n  --service            run as the background service (used by the system)\n  --service-console    run the engine in this console instead (for testing)",
             util::text::ADMIN_LC
         );
         return;
@@ -108,12 +108,12 @@ fn main() {
         single::request_raise();
         return;
     }
-    // With the background service running, the window needs no rights of its own.
-    #[cfg(windows)]
-    let remote = ipc::hello().is_some();
-    #[cfg(not(windows))]
-    let remote = false;
-    if !remote && !util::is_admin() && !args.iter().any(|a| a == "--no-elevate") {
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    // With the background service running, the window needs no rights of its
+    // own, unless the service only admits administrators.
+    let mut remote = ipc::hello().is_some();
+    if !remote && !util::is_admin() && !no_elevate {
+        let service_up = matches!(service::status(), service::Status::Running(_));
         // The elevated child needs the lock; hand it over by releasing ours.
         single::release();
         if util::relaunch_elevated(&[]) {
@@ -122,6 +122,9 @@ fn main() {
         if !single::acquire() {
             single::request_raise();
             return;
+        }
+        if service_up {
+            remote = ipc::hello().is_some();
         }
     }
     let minimized = args
@@ -136,31 +139,35 @@ fn main() {
 
     let want_usage = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (shared, backend) = if remote {
-        #[cfg(windows)]
-        {
-            let shared = state::State::new(store::UsageDb::default());
-            let (s2, w2) = (shared.clone(), want_usage.clone());
-            std::thread::Builder::new()
-                .name("reeper-service-poll".into())
-                .spawn(move || ipc::poll_loop(s2, w2))
-                .expect("spawn poll thread");
-            (shared, app::Backend::Remote)
-        }
-        #[cfg(not(windows))]
-        unreachable!()
+        let shared = state::State::new(store::UsageDb::default());
+        let (s2, w2) = (shared.clone(), want_usage.clone());
+        std::thread::Builder::new()
+            .name("reeper-service-poll".into())
+            .spawn(move || ipc::poll_loop(s2, w2))
+            .expect("spawn poll thread");
+        (shared, app::Backend::Remote)
     } else {
         let usage = store::UsageDb::load();
         let shared = state::State::new(usage);
         monitor::start(shared.clone());
-        let engine = engine::Engine::start(shared.clone());
-        (shared, app::Backend::Local(engine))
+        let engine = std::sync::Arc::new(parking_lot::Mutex::new(engine::Engine::start(
+            shared.clone(),
+        )));
+        let stop = engine::spawn_ticker(shared.clone(), engine.clone());
+        (shared, app::Backend::Local(engine, stop))
     };
 
+    let icon = std::sync::Arc::new(egui::IconData {
+        rgba: util::icon_rgba(64),
+        width: 64,
+        height: 64,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Reeper Firewall and Traffic Management")
             .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([760.0, 440.0]),
+            .with_min_inner_size([760.0, 440.0])
+            .with_icon(icon),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -183,7 +190,6 @@ fn main() {
 
 /// Exit after a service install/remove, leaving the error (if any) where the
 /// window that launched this elevated helper can read it.
-#[cfg(windows)]
 fn finish(r: Result<(), String>) -> ! {
     match r {
         Ok(()) => std::process::exit(0),

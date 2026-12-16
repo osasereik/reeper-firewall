@@ -58,7 +58,7 @@ pub fn resolve(domain: &str) -> Vec<IpAddr> {
 }
 
 #[cfg(windows)]
-fn hosts_path() -> PathBuf {
+pub fn hosts_path() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     PathBuf::from(root)
         .join("System32")
@@ -68,7 +68,7 @@ fn hosts_path() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn hosts_path() -> PathBuf {
+pub fn hosts_path() -> PathBuf {
     PathBuf::from("/etc/hosts")
 }
 

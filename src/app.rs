@@ -1,4 +1,7 @@
-//! egui user interface.
+//! egui user interface. The newer tabs (Inbound, Automation, Alerts,
+//! Settings) and the pop-ups live in `panels.rs`.
+
+mod panels;
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -9,12 +12,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::{Column, DatePickerButton, TableBuilder};
 use jiff::civil::Date;
+use parking_lot::Mutex;
 
 use crate::dates::{self, Period};
 use crate::engine::{Action, Engine, Notice};
-use crate::state::{AppInfo, EtwStatus, Shared, State};
+use crate::state::{AlertKind, AppInfo, EtwStatus, Shared, State};
 use crate::store::Rules;
 use crate::util::{fmt_ago, fmt_bytes, fmt_limit, fmt_limits, fmt_rate};
+
+pub use panels::{ListInput, ProfileEditor, ScheduleEditor, UsageView};
 
 const C_DOWN: Color32 = Color32::from_rgb(86, 170, 255);
 const C_UP: Color32 = Color32::from_rgb(255, 160, 70);
@@ -28,9 +34,43 @@ enum Tab {
     Overview,
     Apps,
     Connections,
+    Inbound,
     Destinations,
     Rules,
+    Automation,
+    Alerts,
     Usage,
+    Settings,
+}
+
+impl Tab {
+    const ALL: [(Tab, &'static str); 10] = [
+        (Tab::Overview, "Overview"),
+        (Tab::Apps, "Apps"),
+        (Tab::Connections, "Connections"),
+        (Tab::Inbound, "Inbound"),
+        (Tab::Destinations, "Destinations"),
+        (Tab::Rules, "Rules"),
+        (Tab::Automation, "Automation"),
+        (Tab::Alerts, "Alerts"),
+        (Tab::Usage, "Usage"),
+        (Tab::Settings, "Settings"),
+    ];
+
+    fn from_name(name: &str) -> Tab {
+        match name {
+            "apps" => Tab::Apps,
+            "connections" => Tab::Connections,
+            "inbound" => Tab::Inbound,
+            "destinations" => Tab::Destinations,
+            "rules" => Tab::Rules,
+            "automation" => Tab::Automation,
+            "alerts" => Tab::Alerts,
+            "usage" => Tab::Usage,
+            "settings" => Tab::Settings,
+            _ => Tab::Overview,
+        }
+    }
 }
 
 /// Which column a table is sorted by, and in which direction. Clicking a
@@ -162,10 +202,10 @@ impl LimitDialog {
 
 /// Who does the enforcement work.
 pub enum Backend {
-    /// The engine runs inside this (elevated) window.
-    Local(Engine),
-    /// The Windows background service runs it; this window only talks to it.
-    #[cfg(windows)]
+    /// The engine runs inside this (elevated) process, ticked by its own
+    /// thread; the flag stops that thread.
+    Local(Arc<Mutex<Engine>>, Arc<AtomicBool>),
+    /// The background service runs it; this window only talks to it.
     Remote,
 }
 
@@ -182,7 +222,6 @@ pub struct App {
     inputs_seeded: bool,
     /// Relaunch the window after a service install/remove, so it picks the right mode.
     restart: bool,
-    #[cfg(windows)]
     service_status: Option<(crate::service::Status, Instant)>,
     tab: Tab,
     search: String,
@@ -211,6 +250,32 @@ pub struct App {
     /// Minimize on the first frame (autostart launches).
     start_minimized: bool,
     last_raise_check: Instant,
+
+    /// Highest alert sequence the user has looked at (Alerts tab open).
+    alerts_seen: u64,
+    /// Highest alert sequence announced with a balloon.
+    alerts_announced: u64,
+    /// The window is hidden in the tray.
+    hidden: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    last_tray_update: Instant,
+    usage_view: UsageView,
+    inbound_sort: SortState,
+    inbound_show_udp: bool,
+    alerts_filter: Option<AlertKind>,
+    profile_editor: Option<ProfileEditor>,
+    sched_editor: Option<ScheduleEditor>,
+    list_input: ListInput,
+    /// Data-cap inputs (GB) and whether they were filled from the rules.
+    cap_daily: f64,
+    cap_monthly: f64,
+    cap_daily_on: bool,
+    cap_monthly_on: bool,
+    cap_lockdown: bool,
+    caps_seeded: bool,
+    hosts_cap_input: usize,
+    /// The pending-programs pop-up was dismissed for these paths.
+    ask_dismissed: HashSet<String>,
 }
 
 impl App {
@@ -239,21 +304,13 @@ impl App {
             want_usage,
             inputs_seeded: false,
             restart: false,
-            #[cfg(windows)]
             service_status: None,
             checked: HashSet::new(),
             limit_dialog: None,
             global_limit_input: LimitInput::from_bytes(None),
             global_down_input: LimitInput::from_bytes(None),
             block_input: String::new(),
-            tab: match start_tab.as_deref() {
-                Some("apps") => Tab::Apps,
-                Some("connections") => Tab::Connections,
-                Some("destinations") => Tab::Destinations,
-                Some("rules") => Tab::Rules,
-                Some("usage") => Tab::Usage,
-                _ => Tab::Overview,
-            },
+            tab: Tab::from_name(start_tab.as_deref().unwrap_or("")),
             search: String::new(),
             selected_app: None,
             status: None,
@@ -267,6 +324,25 @@ impl App {
             quitting: false,
             start_minimized,
             last_raise_check: Instant::now(),
+            alerts_seen: 0,
+            alerts_announced: 0,
+            hidden: false,
+            last_tray_update: Instant::now(),
+            usage_view: UsageView::Apps,
+            inbound_sort: SortState::new(3, true),
+            inbound_show_udp: false,
+            alerts_filter: None,
+            profile_editor: None,
+            sched_editor: None,
+            list_input: ListInput::default(),
+            cap_daily: 5.0,
+            cap_monthly: 100.0,
+            cap_daily_on: false,
+            cap_monthly_on: false,
+            cap_lockdown: false,
+            caps_seeded: false,
+            hosts_cap_input: 60_000,
+            ask_dismissed: HashSet::new(),
         };
 
         app.seed_inputs();
@@ -281,7 +357,7 @@ impl App {
         }
         let (known, up, down, autostart) = {
             let s = self.shared.lock();
-            let known = matches!(self.backend, Backend::Local(_)) || s.service_pid.is_some();
+            let known = matches!(self.backend, Backend::Local(..)) || s.service_pid.is_some();
             (known, s.rules.global_up_limit, s.rules.global_down_limit, s.rules.autostart)
         };
         if !known {
@@ -289,6 +365,12 @@ impl App {
         }
         self.global_limit_input = LimitInput::from_bytes(up);
         self.global_down_input = LimitInput::from_bytes(down);
+        {
+            let s = self.shared.lock();
+            self.alerts_seen = s.alert_seq;
+            self.alerts_announced = s.alert_seq;
+            self.hosts_cap_input = s.rules.hosts_cap;
+        }
         self.inputs_seeded = true;
         // Keep the startup registration pointing at this executable.
         if autostart {
@@ -309,16 +391,8 @@ impl App {
     }
 
     fn is_remote(&self) -> bool {
-        #[cfg(windows)]
-        {
-            matches!(self.backend, Backend::Remote)
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        matches!(self.backend, Backend::Remote)
     }
-
 
     fn open_limit_dialog(&mut self, rules: &Rules, targets: Vec<(String, String)>) {
         let current = targets.first().and_then(|(p, _)| rules.limit_for(p));
@@ -343,6 +417,10 @@ impl App {
                 self.quitting = true;
                 return;
             }
+            Action::ExportUsage => {
+                self.export_usage();
+                return;
+            }
             Action::PickAndBlock => {
                 let picked = rfd::FileDialog::new()
                     .set_title("Choose a program to block")
@@ -356,12 +434,10 @@ impl App {
                 return;
             }
             Action::InstallService => {
-                #[cfg(windows)]
                 self.service_change(true);
                 return;
             }
             Action::UninstallService => {
-                #[cfg(windows)]
                 self.service_change(false);
                 return;
             }
@@ -396,8 +472,7 @@ impl App {
             _ => {}
         }
         let notices = match &mut self.backend {
-            Backend::Local(engine) => engine.apply(action),
-            #[cfg(windows)]
+            Backend::Local(engine, _) => engine.lock().apply(action),
             Backend::Remote => match crate::ipc::apply(action) {
                 Ok(n) => n,
                 Err(e) => vec![Notice {
@@ -409,7 +484,6 @@ impl App {
         self.show(notices);
     }
 
-    #[cfg(windows)]
     fn service_status_cached(&mut self) -> crate::service::Status {
         let stale = self
             .service_status
@@ -423,11 +497,15 @@ impl App {
 
     /// Install or remove the background service through an elevated helper
     /// process, then relaunch this window so it runs in the matching mode.
-    #[cfg(windows)]
     fn service_change(&mut self, install: bool) {
-        if install && matches!(self.backend, Backend::Local(_)) {
-            // Free the traffic-capture session so the service can take it.
-            crate::monitor::stop();
+        if install {
+            if let Backend::Local(engine, stop) = &self.backend {
+                // Free the traffic-capture session and the firewall so the
+                // service can take them over.
+                stop.store(true, Ordering::SeqCst);
+                engine.lock().shutdown();
+                crate::monitor::stop();
+            }
         }
         let arg = if install {
             "--install-service"
@@ -471,17 +549,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(1000));
         let mut actions: Vec<Action> = Vec::new();
-        #[allow(irrefutable_let_patterns)]
-        if let Backend::Local(engine) = &mut self.backend {
-            let notices = engine.tick();
-            self.show(notices);
-        }
         self.want_usage
             .store(self.tab == Tab::Usage, Ordering::Relaxed);
         self.seed_inputs();
-        // Messages the service produced on its own (limit results and the like).
+        // Messages the engine produced on its own (limit results and the like).
         let fresh: Vec<Notice> = {
-            let mut s = self.shared.lock();
+            let s = self.shared.lock();
             self.keep_running = s.rules.keep_running;
             let v: Vec<Notice> = s
                 .notices
@@ -493,13 +566,10 @@ impl eframe::App for App {
                 })
                 .collect();
             self.last_notice_seq = self.last_notice_seq.max(s.notice_seq);
-            // In local mode the ring is unused; keep it empty.
-            if matches!(self.backend, Backend::Local(_)) {
-                s.notices.clear();
-            }
             v
         };
         self.show(fresh);
+        self.tray_frame(ui.ctx(), &mut actions);
 
         let shared = self.shared.clone();
         {
@@ -511,15 +581,22 @@ impl eframe::App for App {
                     ui.label(RichText::new("Reeper").size(20.0).strong())
                         .on_hover_text("Reeper Firewall and Traffic Management");
                     ui.separator();
-                    for (tab, label) in [
-                        (Tab::Overview, "Overview"),
-                        (Tab::Apps, "Apps"),
-                        (Tab::Connections, "Connections"),
-                        (Tab::Destinations, "Destinations"),
-                        (Tab::Rules, "Rules"),
-                        (Tab::Usage, "Usage"),
-                    ] {
-                        if ui.selectable_label(self.tab == tab, label).clicked() {
+                    let unread = s.alerts.iter().filter(|a| a.seq > self.alerts_seen).count();
+                    let pending = s.pending.len();
+                    for (tab, label) in Tab::ALL {
+                        let text = match tab {
+                            Tab::Alerts if unread > 0 => format!("Alerts ({unread})"),
+                            Tab::Rules if pending > 0 => format!("Rules ({pending} waiting)"),
+                            _ => label.to_string(),
+                        };
+                        let text = if (tab == Tab::Alerts && unread > 0)
+                            || (tab == Tab::Rules && pending > 0)
+                        {
+                            RichText::new(text).color(C_WARN)
+                        } else {
+                            RichText::new(text)
+                        };
+                        if ui.selectable_label(self.tab == tab, text).clicked() {
                             self.tab = tab;
                         }
                     }
@@ -535,7 +612,15 @@ impl eframe::App for App {
                                 .monospace(),
                         );
                         if s.lockdown {
-                            ui.label(RichText::new("LOCKDOWN").color(C_BAD).strong());
+                            ui.label(RichText::new("LOCKDOWN").color(C_BAD).strong())
+                                .on_hover_text(format!("Lockdown is on ({})", s.lockdown_source));
+                        }
+                        if let Some(h) = &s.caps.hit {
+                            ui.label(RichText::new(format!("{h} cap reached")).color(C_WARN).strong());
+                        }
+                        if !s.profile.is_empty() {
+                            ui.label(RichText::new(format!("profile: {}", s.profile)).color(C_DIM))
+                                .on_hover_text(format!("Network: {}", s.network));
                         }
                     });
                 });
@@ -597,14 +682,24 @@ impl eframe::App for App {
                 });
             });
 
-            egui::CentralPanel::default().show(ui, |ui| match self.tab {
-                Tab::Overview => self.overview(ui, &s, &mut actions),
-                Tab::Apps => self.apps_tab(ui, &s, &mut actions),
-                Tab::Connections => self.connections_tab(ui, &s),
-                Tab::Destinations => self.destinations_tab(ui, &s, &mut actions),
-                Tab::Rules => self.rules_tab(ui, &s, &mut actions),
-                Tab::Usage => self.usage_tab(ui, &s),
+            egui::CentralPanel::default().show(ui, |ui| {
+                match self.tab {
+                    Tab::Overview => self.overview(ui, &s, &mut actions),
+                    Tab::Apps => self.apps_tab(ui, &s, &mut actions),
+                    Tab::Connections => self.connections_tab(ui, &s),
+                    Tab::Inbound => self.inbound_tab(ui, &s, &mut actions),
+                    Tab::Destinations => self.destinations_tab(ui, &s, &mut actions),
+                    Tab::Rules => self.rules_tab(ui, &s, &mut actions),
+                    Tab::Automation => self.automation_tab(ui, &s, &mut actions),
+                    Tab::Alerts => self.alerts_tab(ui, &s, &mut actions),
+                    Tab::Usage => self.usage_tab(ui, &s, &mut actions),
+                    Tab::Settings => self.settings_tab(ui, &s, &mut actions),
+                }
+                self.pending_window(ui, &s, &mut actions);
             });
+            if self.tab == Tab::Alerts {
+                self.alerts_seen = self.alerts_seen.max(s.alert_seq);
+            }
         }
 
         for a in actions {
@@ -614,28 +709,30 @@ impl eframe::App for App {
             self.relaunch();
         }
 
-        // Window management: raise on a second launch, minimize instead of
-        // closing while "keep running" is on, close for real after Quit.
+        // Window management: raise on a second launch, hide to the tray or
+        // minimize instead of closing while "keep running" is on, close for
+        // real after Quit.
         let ctx = ui.ctx();
         if std::mem::take(&mut self.start_minimized) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.hide_window(ctx);
         }
         if crate::single::take_raise_request(&mut self.last_raise_check) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.show_window(ctx);
         }
         if self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.keep_running && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.hide_window(ctx);
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        #[allow(irrefutable_let_patterns)]
-        if let Backend::Local(engine) = &mut self.backend {
-            engine.shutdown();
+        #[cfg(windows)]
+        crate::tray::stop();
+        if let Backend::Local(engine, stop) = &mut self.backend {
+            stop.store(true, Ordering::SeqCst);
+            engine.lock().shutdown();
             crate::monitor::stop();
         }
     }
@@ -645,17 +742,16 @@ impl App {
     /// Status-bar text for how this window is doing its work.
     fn mode_label(&self, s: &State) -> (String, Color32, String) {
         match &self.backend {
-            Backend::Local(_) if s.is_admin => (
+            Backend::Local(..) if s.is_admin => (
                 crate::util::text::ADMIN.to_string(),
                 C_OK,
                 "Rules and limits are enforced by this window; install the background service to keep them enforced when it is closed.".to_string(),
             ),
-            Backend::Local(_) => (
+            Backend::Local(..) => (
                 crate::util::text::NOT_ELEVATED.to_string(),
                 C_BAD,
                 String::new(),
             ),
-            #[cfg(windows)]
             Backend::Remote => match (&s.service_error, s.service_pid) {
                 (Some(e), _) => ("Service: not reachable".to_string(), C_BAD, e.clone()),
                 (None, Some(pid)) => (
@@ -683,18 +779,47 @@ fn stat_tile(ui: &mut Ui, title: &str, value: String, color: Color32, sub: Optio
 }
 
 fn block_button(ui: &mut Ui, app: &AppInfo, blocked: bool, actions: &mut Vec<Action>) {
+    block_button_src(ui, app, blocked, None, actions)
+}
+
+/// Allowed / Blocked / Held toggle. `source` is the rule's origin when blocked.
+fn block_button_src(
+    ui: &mut Ui,
+    app: &AppInfo,
+    blocked: bool,
+    source: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
     if app.path.is_empty() || app.key == "system" {
         ui.add_enabled(false, egui::Button::new("n/a"))
             .on_disabled_hover_text("Kernel / unknown process cannot be blocked by path");
         return;
     }
+    if blocked && source == Some("ask") {
+        ui.add(
+            egui::Button::new(RichText::new("Held").color(Color32::BLACK))
+                .fill(C_WARN.gamma_multiply(0.8)),
+        )
+        .on_hover_text("Ask mode is holding this program until you decide (see the pop-up or the Rules tab)");
+        return;
+    }
     if blocked {
+        let hover = match source {
+            Some(s) if s.starts_with("profile:") => {
+                format!("Blocked by profile '{}'. Click to allow (the profile will block it again).", &s[8..])
+            }
+            Some(s) if s.starts_with("schedule:") => {
+                format!("Blocked by schedule '{}'. Click to allow (the schedule will block it again).", &s[9..])
+            }
+            Some("session") => "Blocked until Reeper restarts. Click to allow again".to_string(),
+            _ => "Click to allow again".to_string(),
+        };
         if ui
             .add(
                 egui::Button::new(RichText::new("Blocked").color(Color32::WHITE))
                     .fill(C_BAD.gamma_multiply(0.7)),
             )
-            .on_hover_text("Click to allow again")
+            .on_hover_text(hover)
             .clicked()
         {
             actions.push(Action::Unblock(app.path.clone()));
@@ -1111,7 +1236,9 @@ impl App {
                             };
                             ui.label(txt);
                         });
-                        row.col(|ui| block_button(ui, a, blocked, actions));
+                        row.col(|ui| {
+                            block_button_src(ui, a, blocked, rules.source_of(&a.path), actions)
+                        });
                         row.col(|ui| {
                             if !can_act {
                                 ui.label(RichText::new("n/a").color(C_DIM));
@@ -1655,88 +1782,6 @@ impl App {
             ui.add_space(6.0);
         }
 
-        #[cfg(windows)]
-        {
-            ui.label(RichText::new("Background service").strong());
-            let status = self.service_status_cached();
-            let installed = !matches!(status, crate::service::Status::NotInstalled);
-            ui.horizontal(|ui| {
-                let (txt, col) = match &status {
-                    crate::service::Status::Running(_) => {
-                        (format!("Service {}", status.label()), C_OK)
-                    }
-                    crate::service::Status::NotInstalled => {
-                        ("Service not installed".to_string(), C_WARN)
-                    }
-                    other => (format!("Service {}", other.label()), C_WARN),
-                };
-                ui.label(RichText::new(txt).color(col));
-                ui.separator();
-                if installed {
-                    if ui
-                        .button("Remove service")
-                        .on_hover_text("Stop and unregister the background service (asks for administrator rights)")
-                        .clicked()
-                    {
-                        actions.push(Action::UninstallService);
-                    }
-                } else if ui
-                    .button("Install service")
-                    .on_hover_text("Register Reeper as a Windows service that starts at boot (asks for administrator rights once)")
-                    .clicked()
-                {
-                    actions.push(Action::InstallService);
-                }
-            });
-            ui.label(
-                RichText::new(crate::util::text::SERVICE_NOTE)
-                    .color(C_DIM)
-                    .small(),
-            );
-            ui.add_space(6.0);
-        }
-
-        ui.label(RichText::new("Startup").strong());
-        ui.horizontal(|ui| {
-            let mut a = s.rules.autostart;
-            let label = if self.is_remote() {
-                "Open the Reeper window when I sign in"
-            } else {
-                "Start Reeper when I sign in, with full rights and no prompt"
-            };
-            if ui.checkbox(&mut a, label).changed() {
-                actions.push(Action::SetAutostart(a));
-            }
-        });
-        ui.horizontal(|ui| {
-            let mut k = s.rules.keep_running;
-            if ui
-                .checkbox(
-                    &mut k,
-                    "Keep running when the window is closed (it minimizes instead)",
-                )
-                .changed()
-            {
-                actions.push(Action::SetKeepRunning(k));
-            }
-            ui.separator();
-            if ui
-                .button("Quit Reeper")
-                .on_hover_text("Stop Reeper now (rules and limits stay saved)")
-                .clicked()
-            {
-                actions.push(Action::Quit);
-            }
-        });
-        ui.label(
-            RichText::new(crate::util::text::AUTOSTART_NOTE)
-                .color(C_DIM)
-                .small(),
-        );
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
         ui.horizontal(|ui| {
             if ui.button("Block a program…").clicked() {
                 actions.push(Action::PickAndBlock);
@@ -1747,6 +1792,9 @@ impl App {
             } else {
                 "Lockdown (block all outbound)"
             };
+            if s.lockdown && s.lockdown_source != "by hand" {
+                ui.label(RichText::new(format!("on: {}", s.lockdown_source)).color(C_BAD).small());
+            }
             let fill = if s.lockdown {
                 C_BAD.gamma_multiply(0.6)
             } else {
@@ -1788,7 +1836,8 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label("This deletes every program, address and domain block, the lockdown rule, every speed limit and Reeper's hosts-file entries.");
+                    ui.label("This deletes every program, address and domain block, the lockdown rule, every speed limit and Reeper's hosts-file entries for single domains.");
+                    ui.label(RichText::new("Profiles, schedules, block lists and allowed programs stay; an active profile or schedule re-applies its own blocks.").color(C_DIM).small());
                     ui.horizontal(|ui| {
                         if ui.button("Remove everything").clicked() {
                             actions.push(Action::RemoveAll);
@@ -1809,6 +1858,7 @@ impl App {
         let blocked_ips = s.rules.blocked_ips.clone();
         let blocked_domains = s.rules.blocked_domains.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
+            self.held_section(ui, s, actions);
             ui.label(
                 RichText::new(format!(
                     "Blocked addresses and domains ({})",
@@ -1885,7 +1935,7 @@ impl App {
                         .color(C_DIM),
                 );
             }
-            for r in &blocked {
+            for r in blocked.iter().filter(|r| r.source != "ask") {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.set_min_width(ui.available_width());
@@ -1893,7 +1943,19 @@ impl App {
                             actions.push(Action::Unblock(r.path.clone()));
                         }
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&r.name).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&r.name).strong());
+                                let tag = match r.source.as_str() {
+                                    "" => None,
+                                    "session" => Some("until restart".to_string()),
+                                    s if s.starts_with("profile:") => Some(format!("profile {}", &s[8..])),
+                                    s if s.starts_with("schedule:") => Some(format!("schedule {}", &s[9..])),
+                                    s => Some(s.to_string()),
+                                };
+                                if let Some(t) = tag {
+                                    ui.label(RichText::new(t).color(C_WARN).small());
+                                }
+                            });
                             ui.label(RichText::new(&r.path).color(C_DIM).small());
                         });
                         if !std::path::Path::new(&r.path).exists() {
@@ -1997,11 +2059,15 @@ impl App {
                     });
                 });
             }
+
+            ui.add_space(12.0);
+            ui.separator();
+            self.known_section(ui, s, actions);
         });
         self.limit_dialog_window(ui, s, actions);
     }
 
-    fn usage_tab(&mut self, ui: &mut Ui, s: &State) {
+    fn usage_tab(&mut self, ui: &mut Ui, s: &State, actions: &mut Vec<Action>) {
         let today = dates::today();
         let first = s.usage.first_day().and_then(dates::parse);
         let custom = (self.usage_from, self.usage_to);
@@ -2015,6 +2081,19 @@ impl App {
                 if !p.hint().is_empty() {
                     r.on_hover_text(p.hint());
                 }
+            }
+            ui.separator();
+            ui.label("Show:");
+            ui.selectable_value(&mut self.usage_view, UsageView::Apps, "Apps");
+            ui.selectable_value(&mut self.usage_view, UsageView::Hosts, "Destinations")
+                .on_hover_text("Where the data went, by host name (recorded from now on)");
+            ui.separator();
+            if ui
+                .button("Export CSV…")
+                .on_hover_text("Save the table below (for the period shown) as a CSV file")
+                .clicked()
+            {
+                actions.push(Action::ExportUsage);
             }
         });
         if self.usage_period == Period::Custom {
@@ -2173,6 +2252,11 @@ impl App {
             self.usage_period = Period::Custom;
             self.usage_from = day;
             self.usage_to = day;
+        }
+
+        if self.usage_view == UsageView::Hosts {
+            self.usage_hosts_table(ui, s, &from_s, &to_s);
+            return;
         }
 
         // Per-app usage summed over the period.

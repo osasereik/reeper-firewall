@@ -188,13 +188,23 @@ fn handle(msg: &mut Message, num: u16, ctx: &mut Ctx) {
     };
     let path = ctx.owner(pkt.proto, local, remote);
     let e = engine().lock();
+    let dropped = |path: &str| crate::firewall::Dropped {
+        path: path.to_string(),
+        remote: Some(remote),
+        local_port: local.port(),
+        proto: if pkt.proto == Proto::Tcp { 6 } else { 17 },
+        inbound: num != Q_OUT,
+        ours: true,
+    };
     if e.lockdown {
         msg.set_verdict(Verdict::Drop);
+        crate::firewall::note_drop(dropped(path.as_deref().unwrap_or("")));
         return;
     }
     if let Some(p) = path {
         if e.blocked_apps.contains(&p) {
             msg.set_verdict(Verdict::Drop);
+            crate::firewall::note_drop(dropped(&p));
             return;
         }
         if let Some(m) = e.marks.get(&p) {
