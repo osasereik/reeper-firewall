@@ -231,6 +231,27 @@ pub struct AppUsage {
     pub up: u64,
 }
 
+/// One app's usage summed over a range of days.
+#[derive(Clone, Debug, Default)]
+pub struct RangeAppUsage {
+    pub key: String,
+    pub name: String,
+    pub path: String,
+    pub down: u64,
+    pub up: u64,
+    /// Days in the range on which the app had traffic.
+    pub days: u32,
+}
+
+/// Totals for one day.
+#[derive(Clone, Debug)]
+pub struct DayTotals {
+    pub day: String,
+    pub down: u64,
+    pub up: u64,
+    pub apps: usize,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct UsageDb {
     /// day (YYYY-MM-DD) -> app key -> usage
@@ -277,11 +298,73 @@ impl UsageDb {
         (entry.down, entry.up)
     }
 
-    pub fn day_totals(&self, day: &str) -> (u64, u64) {
-        self.days
-            .get(day)
-            .map(|d| d.values().fold((0, 0), |a, u| (a.0 + u.down, a.1 + u.up)))
-            .unwrap_or((0, 0))
+    /// Earliest day with any data.
+    pub fn first_day(&self) -> Option<&str> {
+        self.days.keys().next().map(String::as_str)
+    }
+
+    /// Days with data inside the inclusive `from..=to` range (either order).
+    fn in_range<'a>(
+        &'a self,
+        from: &str,
+        to: &str,
+    ) -> std::collections::btree_map::Range<'a, String, BTreeMap<String, AppUsage>> {
+        use std::ops::Bound::Included;
+        let (from, to) = if from <= to { (from, to) } else { (to, from) };
+        self.days.range::<str, _>((Included(from), Included(to)))
+    }
+
+    /// Bytes received and sent over the range.
+    pub fn range_totals(&self, from: &str, to: &str) -> (u64, u64) {
+        self.in_range(from, to)
+            .flat_map(|(_, m)| m.values())
+            .fold((0, 0), |a, u| (a.0 + u.down, a.1 + u.up))
+    }
+
+    /// Per-app usage summed over the range, unsorted.
+    pub fn range_apps(&self, from: &str, to: &str) -> Vec<RangeAppUsage> {
+        let mut acc: BTreeMap<&str, RangeAppUsage> = BTreeMap::new();
+        for (_, apps) in self.in_range(from, to) {
+            for (key, u) in apps {
+                let e = acc.entry(key.as_str()).or_insert_with(|| RangeAppUsage {
+                    key: key.clone(),
+                    name: u.name.clone(),
+                    path: u.path.clone(),
+                    down: 0,
+                    up: 0,
+                    days: 0,
+                });
+                e.down += u.down;
+                e.up += u.up;
+                e.days += 1;
+                // Prefer the most recent name/path the app was seen under.
+                e.name = u.name.clone();
+                e.path = u.path.clone();
+            }
+        }
+        acc.into_values().collect()
+    }
+
+    /// Totals for each day with data in the range, oldest first.
+    pub fn range_days(&self, from: &str, to: &str) -> Vec<DayTotals> {
+        self.in_range(from, to)
+            .map(|(day, m)| {
+                let (down, up) = m.values().fold((0, 0), |a, u| (a.0 + u.down, a.1 + u.up));
+                DayTotals {
+                    day: day.clone(),
+                    down,
+                    up,
+                    apps: m.len(),
+                }
+            })
+            .collect()
+    }
+
+    /// One app's usage on each day it was seen in the range, oldest first.
+    pub fn app_days(&self, from: &str, to: &str, key: &str) -> Vec<(String, u64, u64)> {
+        self.in_range(from, to)
+            .filter_map(|(day, m)| m.get(key).map(|u| (day.clone(), u.down, u.up)))
+            .collect()
     }
 
     /// Drop days older than `keep_days`.
@@ -294,5 +377,43 @@ impl UsageDb {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn db() -> UsageDb {
+        let mut db = UsageDb::default();
+        db.add("2026-12-13", "a", "A", "/a", 10, 1);
+        db.add("2026-12-14", "a", "A", "/a", 20, 2);
+        db.add("2026-12-14", "b", "B", "/b", 5, 5);
+        db.add("2026-12-16", "a", "A2", "/a2", 40, 4);
+        db
+    }
+
+    #[test]
+    fn range_sums_and_counts_days() {
+        let db = db();
+        assert_eq!(db.range_totals("2026-12-13", "2026-12-14"), (35, 8));
+        assert_eq!(db.range_totals("2026-12-14", "2026-12-13"), (35, 8));
+        assert_eq!(db.range_totals("2026-12-15", "2026-12-15"), (0, 0));
+        assert_eq!(db.first_day(), Some("2026-12-13"));
+
+        let apps = db.range_apps("2026-12-01", "2026-12-31");
+        let a = apps.iter().find(|x| x.key == "a").unwrap();
+        assert_eq!((a.down, a.up, a.days), (70, 7, 3));
+        assert_eq!(a.name, "A2");
+        let b = apps.iter().find(|x| x.key == "b").unwrap();
+        assert_eq!((b.down, b.up, b.days), (5, 5, 1));
+
+        let days = db.range_days("2026-12-13", "2026-12-16");
+        assert_eq!(days.len(), 3);
+        assert_eq!((days[1].day.as_str(), days[1].down, days[1].apps), ("2026-12-14", 25, 2));
+
+        let ad = db.app_days("2026-12-13", "2026-12-16", "a");
+        assert_eq!(ad.len(), 3);
+        assert_eq!(ad[2], ("2026-12-16".to_string(), 40, 4));
     }
 }

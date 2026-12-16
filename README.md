@@ -25,7 +25,10 @@ What it shows
   (type any of them into the box), a file picker to block any program, a
   **Lockdown** kill switch that blocks all new connections, speed limits (per
   program and for the whole PC, upload and download), and a reset button.
-- **Usage**: per-app data usage by day, kept on disk for 400 days.
+- **Usage**: per-app data usage for today, yesterday, this or last week, this or last
+  month, the last 7 or 30 days, all time, or any custom date range; a per-day
+  breakdown with a "View" button for each day, and a hover on the Days column
+  showing one app's daily split. Kept on disk for 400 days.
 
 Every table sorts by any column: click a header, click again to flip the
 direction.
@@ -180,6 +183,7 @@ src/main.rs              entry point, elevation, single instance, --autostart la
 src/app.rs               egui user interface (shared by both platforms)
 src/state.rs             shared state between monitor threads and the UI
 src/store.rs             rules.json / usage.json persistence
+src/dates.rs             date-range presets for the Usage tab
 src/autostart.rs         scheduled task (Windows) / autostart entry + polkit policy (Linux)
 src/single.rs            one-instance lock and "raise the window" request
 src/domains.rs           domain blocking helpers: lookup, hosts file, DNS flush

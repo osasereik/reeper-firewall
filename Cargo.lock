@@ -625,6 +625,7 @@ dependencies = [
  "egui",
  "enum-map",
  "itertools",
+ "jiff",
  "log",
  "profiling",
 ]
@@ -1160,10 +1161,13 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2291,6 +2295,7 @@ dependencies = [
  "egui_extras",
  "env_logger",
  "ferrisetw",
+ "jiff",
  "libc",
  "log",
  "nfq",

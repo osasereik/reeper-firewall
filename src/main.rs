@@ -4,6 +4,7 @@
 
 mod app;
 mod autostart;
+mod dates;
 mod domains;
 mod firewall;
 #[cfg(target_os = "linux")]

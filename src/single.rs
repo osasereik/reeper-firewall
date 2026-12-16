@@ -45,6 +45,11 @@ mod platform {
     static HELD: Mutex<Option<usize>> = Mutex::new(None);
 
     pub fn acquire() -> bool {
+        // Development aid: let a second (view-only) window open next to a
+        // running instance, for checking UI changes without stopping it.
+        if std::env::var_os("REEPER_ALLOW_SECOND_INSTANCE").is_some() {
+            return true;
+        }
         // "Global" so elevated and non-elevated launches see the same mutex.
         let name = crate::util::to_wide("Global\\ReeperFirewallSingleInstance");
         let h: HANDLE = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };

@@ -5,8 +5,10 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, DatePickerButton, TableBuilder};
+use jiff::civil::Date;
 
+use crate::dates::{self, Period};
 use crate::firewall::{Firewall, Installed, Target};
 use crate::shaper::{Outcome, Shaper};
 use crate::state::{AppInfo, EtwStatus, Shared, State};
@@ -211,7 +213,10 @@ pub struct App {
     conns_sort: SortState,
     dests_sort: SortState,
     usage_sort: SortState,
-    usage_day: String,
+    /// Period shown on the Usage tab, and the custom from/to pair.
+    usage_period: Period,
+    usage_from: Date,
+    usage_to: Date,
     confirm_lockdown: bool,
     confirm_remove_all: bool,
     /// Set by "Quit": the next close request really closes.
@@ -271,7 +276,9 @@ impl App {
         };
 
         let mut app = Self {
-            usage_day: crate::util::today(),
+            usage_period: Period::Today,
+            usage_from: dates::today(),
+            usage_to: dates::today(),
             shared,
             fw,
             fw_error,
@@ -2336,20 +2343,76 @@ impl App {
     }
 
     fn usage_tab(&mut self, ui: &mut Ui, s: &State) {
-        let days: Vec<String> = s.usage.days.keys().rev().cloned().collect();
-        if !days.contains(&self.usage_day) {
-            self.usage_day = days.first().cloned().unwrap_or_else(crate::util::today);
+        let today = dates::today();
+        let first = s.usage.first_day().and_then(dates::parse);
+        let custom = (self.usage_from, self.usage_to);
+        let before = dates::resolve(self.usage_period, today, custom, first);
+
+        let prev = self.usage_period;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Period:");
+            for p in Period::ALL {
+                let r = ui.selectable_value(&mut self.usage_period, p, p.label());
+                if !p.hint().is_empty() {
+                    r.on_hover_text(p.hint());
+                }
+            }
+        });
+        if self.usage_period == Period::Custom {
+            if prev != Period::Custom {
+                // Just switched to Custom: start from what was on screen.
+                self.usage_from = before.0;
+                self.usage_to = before.1;
+            }
+            ui.horizontal(|ui| {
+                ui.label("From:");
+                ui.add(
+                    DatePickerButton::new(&mut self.usage_from)
+                        .id_salt("usage_from")
+                        .show_icon(false)
+                        .highlight_weekends(false),
+                );
+                ui.label("To:");
+                ui.add(
+                    DatePickerButton::new(&mut self.usage_to)
+                        .id_salt("usage_to")
+                        .show_icon(false)
+                        .highlight_weekends(false),
+                );
+                if ui.small_button("Today").clicked() {
+                    self.usage_from = today;
+                    self.usage_to = today;
+                }
+            });
         }
+
+        let (from, to) = dates::resolve(
+            self.usage_period,
+            today,
+            (self.usage_from, self.usage_to),
+            first,
+        );
+        let from_s = from.to_string();
+        let to_s = to.to_string();
+        let span = dates::day_count(from, to);
+        let (d, u) = s.usage.range_totals(&from_s, &to_s);
+        let day_rows = s.usage.range_days(&from_s, &to_s);
+
         ui.horizontal(|ui| {
-            ui.label("Day:");
-            egui::ComboBox::from_id_salt("usage_day")
-                .selected_text(&self.usage_day)
-                .show_ui(ui, |ui| {
-                    for d in &days {
-                        ui.selectable_value(&mut self.usage_day, d.clone(), d);
-                    }
-                });
-            let (d, u) = s.usage.day_totals(&self.usage_day);
+            let when = if from == to {
+                from_s.clone()
+            } else {
+                format!("{from_s} to {to_s}")
+            };
+            ui.label(RichText::new(when).strong().monospace());
+            ui.label(
+                RichText::new(format!(
+                    "{span} day{}, {} with data",
+                    if span == 1 { "" } else { "s" },
+                    day_rows.len()
+                ))
+                .color(C_DIM),
+            );
             ui.separator();
             ui.label(
                 RichText::new(format!("↓ {}", fmt_bytes(d)))
@@ -2380,22 +2443,90 @@ impl App {
                 .monospace(),
             );
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
-        let mut rows: Vec<_> = s
-            .usage
-            .days
-            .get(&self.usage_day)
-            .map(|m| m.values().collect())
-            .unwrap_or_default();
+        // Per-day totals, newest first. "View" narrows the period to that day.
+        let mut pick_day: Option<Date> = None;
+        if span > 1 {
+            egui::CollapsingHeader::new(format!("By day ({} with data)", day_rows.len()))
+                .id_salt("usage_by_day")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if day_rows.is_empty() {
+                        ui.label(RichText::new("No traffic recorded in this period.").color(C_DIM));
+                        return;
+                    }
+                    let max = day_rows.iter().map(|r| r.down + r.up).max().unwrap_or(1).max(1) as f32;
+                    ui.push_id("usage_days_table", |ui| {
+                        TableBuilder::new(ui)
+                            .striped(true)
+                            .resizable(true)
+                            .max_scroll_height(220.0)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                            .column(Column::initial(110.0))
+                            .column(Column::initial(100.0))
+                            .column(Column::initial(100.0))
+                            .column(Column::initial(100.0))
+                            .column(Column::initial(160.0))
+                            .column(Column::initial(60.0))
+                            .column(Column::remainder())
+                            .header(22.0, |mut h| {
+                                for t in ["Day", "Received", "Sent", "Total", "Relative", "Apps", ""] {
+                                    h.col(|ui| {
+                                        ui.label(RichText::new(t).strong());
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(22.0, day_rows.len(), |mut row| {
+                                    let r = &day_rows[day_rows.len() - 1 - row.index()];
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(&r.day).monospace());
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(fmt_bytes(r.down)).color(C_DOWN).monospace());
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(fmt_bytes(r.up)).color(C_UP).monospace());
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(RichText::new(fmt_bytes(r.down + r.up)).monospace());
+                                    });
+                                    row.col(|ui| {
+                                        let frac = (r.down + r.up) as f32 / max;
+                                        ui.add(egui::ProgressBar::new(frac).desired_width(140.0));
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(r.apps.to_string());
+                                    });
+                                    row.col(|ui| {
+                                        if ui.small_button("View").on_hover_text("Show only this day").clicked() {
+                                            pick_day = dates::parse(&r.day);
+                                        }
+                                    });
+                                });
+                            });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(day) = pick_day {
+            self.usage_period = Period::Custom;
+            self.usage_from = day;
+            self.usage_to = day;
+        }
+
+        // Per-app usage summed over the period.
+        let mut rows = s.usage.range_apps(&from_s, &to_s);
         let sort = self.usage_sort;
-        // Columns: 0 App, 1 Received, 2 Sent, 3 Total, 4 Share, 5 Path.
+        // Columns: 0 App, 1 Received, 2 Sent, 3 Total, 4 Share, 5 Days, 6 Path.
         rows.sort_by(|a, b| {
             let ord = match sort.col {
                 0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 1 => a.down.cmp(&b.down),
                 2 => a.up.cmp(&b.up),
                 3 | 4 => (a.down + a.up).cmp(&(b.down + b.up)),
+                5 => a.days.cmp(&b.days),
                 _ => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
             };
             sort.apply(ord)
@@ -2405,6 +2536,11 @@ impl App {
         let total = rows.iter().map(|u| u.down + u.up).sum::<u64>().max(1) as f32;
         let sort = &mut self.usage_sort;
 
+        ui.label(
+            RichText::new(format!("{} apps with traffic", rows.len()))
+                .color(C_DIM)
+                .small(),
+        );
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -2414,6 +2550,7 @@ impl App {
             .column(Column::initial(100.0))
             .column(Column::initial(100.0))
             .column(Column::initial(160.0))
+            .column(Column::initial(60.0))
             .column(Column::remainder())
             .header(22.0, |mut h| {
                 sort_header(
@@ -2424,6 +2561,7 @@ impl App {
                         ("Sent", true),
                         ("Total", true),
                         ("Share", true),
+                        ("Days", true),
                         ("Path", false),
                     ],
                     0,
@@ -2432,7 +2570,7 @@ impl App {
             })
             .body(|body| {
                 body.rows(22.0, rows.len(), |mut row| {
-                    let u = rows[row.index()];
+                    let u = &rows[row.index()];
                     row.col(|ui| {
                         ui.label(RichText::new(&u.name).strong());
                     });
@@ -2452,6 +2590,24 @@ impl App {
                                 .desired_width(140.0)
                                 .text(format!("{:.0}%", frac * 100.0)),
                         );
+                    });
+                    row.col(|ui| {
+                        let r = ui.label(u.days.to_string());
+                        if span > 1 {
+                            r.on_hover_ui(|ui| {
+                                ui.label(RichText::new(&u.name).strong());
+                                for (day, dd, uu) in s.usage.app_days(&from_s, &to_s, &u.key) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{day}  ↓ {:>9}  ↑ {:>9}",
+                                            fmt_bytes(dd),
+                                            fmt_bytes(uu)
+                                        ))
+                                        .monospace(),
+                                    );
+                                }
+                            });
+                        }
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(&u.path).color(C_DIM).small());
