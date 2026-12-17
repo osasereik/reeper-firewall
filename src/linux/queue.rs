@@ -120,11 +120,7 @@ impl Ctx {
             inode = procfs::find_socket(&self.sockets, proto, local, remote).map(|s| s.inode);
         }
         let inode = inode?;
-        let pid = {
-            let mut o = procfs::owners().lock();
-            o.refresh(std::iter::once(inode));
-            o.pid_of(inode)
-        }?;
+        let pid = procfs::owners().lock().lookup(inode)?;
         let ident = self.procs.get(pid);
         if ident.path.is_empty() {
             None
